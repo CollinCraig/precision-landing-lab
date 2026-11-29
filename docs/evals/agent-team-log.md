@@ -2,7 +2,7 @@
 
 This log records how the AI agent team performs on platform tasks (D-043).
 It is evidence for the "directed an AI agent team" claim, with failures included.
-Each row is one task. "Rounds" counts review rounds until the reviewer said PASS.
+Each row is one task. "Rounds" counts review rounds until the reviewer said PASS, or until the cap in D-048 closed the review (a final confirm-only check is not a round).
 
 | Date | Task | Builder | Reviewer(s) | Rounds | Defects caught by review | Notes |
 |---|---|---|---|---|---|---|

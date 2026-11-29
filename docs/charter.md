@@ -27,6 +27,7 @@ rigor — measured results, safe aborts, honest limitations — shown well.
 | Review | Opposite provider | Important changes get an independent review from a model of the other provider. |
 
 Default staffing: one implementation worker + one reviewer per task.
+Review loops are capped (D-048): two rounds by default, three at most, and nits never reopen review; they go to `docs/follow-ups.md`.
 Effort is raised before switching models.
 
 ## Learning model

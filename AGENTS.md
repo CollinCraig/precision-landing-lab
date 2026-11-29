@@ -21,6 +21,13 @@ and hype, and say plainly what works and what doesn't.
 `tests/test_learner_text.py` checks the STE sentence rules on numbered steps and Safety sections.
 Do not put absolute home paths, usernames, hostnames or emails in tracked files.
 
+## Review loops (D-048)
+
+- Plan for two review rounds. Three is the hard cap; only security or data-loss work may go to five.
+- Open a new round only for a blocker: a correctness, safety, security or data-loss defect, or a missed requirement.
+- Nits never reopen review. Once the blocking fixes land, write the remaining nits in `docs/follow-ups.md` and close the review. Nobody re-reviews them.
+- At the cap, a remaining blocker gets one confirm-only check of that blocker. It is not a new open review.
+
 ## Commit authorship (D-036)
 
 - Agents commit with an agent identity, never as the owner. Use `git -c user.name="Landing Lab Agent (<model>)" -c user.email="agent-<model>@noreply.invalid" commit ...`.
