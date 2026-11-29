@@ -131,6 +131,34 @@ def linked_checkouts(common):
     return roots
 
 
+def _present(path):
+    """True when `path` exists (any type, links not followed). Unreadable: raise InventoryError."""
+    try:
+        os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise InventoryError(f"cannot inspect {path}: {exc.strerror}") from None
+
+
+def enclosing_git(path):
+    """Return the nearest folder at or above `path` with Git metadata, or None.
+
+    This inspects the path itself, not the records of Git: a damaged or missing checkout
+    record cannot hide a checkout. A `.git` entry of any type (a folder, a file with a gitdir
+    pointer, a link) marks a checkout. A folder with HEAD, objects and refs is a Git directory
+    (bare, or the separate Git directory of a checkout, also when it is named `.git`).
+    A folder that cannot be inspected raises InventoryError (fail closed).
+    """
+    for folder in (path, *path.parents):
+        if _present(folder / ".git"):
+            return folder
+        if all(_present(folder / name) for name in ("HEAD", "objects", "refs")):
+            return folder
+    return None
+
+
 def platform_roots():
     """Return every folder that the platform repository owns (D-038).
 
@@ -143,7 +171,12 @@ def platform_roots():
     try:
         out = git("rev-parse", "--git-common-dir", "--git-dir", cwd=PLATFORM_ROOT, text=False).stdout
     except (OSError, subprocess.CalledProcessError):
-        return roots  # no Git, or no repository
+        # No Git, or no repository. When Git metadata exists, discovery failed (for example a
+        # corrupt config or an unreadable gitdir pointer): refuse (review round 2, finding 3).
+        marker = enclosing_git(PLATFORM_ROOT.resolve())
+        if marker is not None:
+            raise InventoryError(f"{marker} has Git metadata, but Git cannot read the repository") from None
+        return roots
     lines = out.split(b"\n")
     if len(lines) != 3 or lines[2] or not all(lines[:2]):
         raise InventoryError("git rev-parse gave an unexpected answer")
@@ -185,6 +218,15 @@ def init(dest):
         return 1
     if inside:
         print(f"Stop. {dest} is inside the platform repository. Choose a folder outside it. Init changed nothing.")
+        return 1
+    try:
+        repository = enclosing_git(dest)  # the destination itself, independent of Git records
+    except InventoryError as exc:
+        print(f"Stop. Cannot check the destination for Git metadata: {exc}. Init changed nothing.")
+        return 1
+    if repository is not None:
+        print(f"Stop. {dest} is inside the Git checkout or Git directory {repository}. "
+              "Choose a folder outside every Git repository. Init changed nothing.")
         return 1
     if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
         print(f"Stop. {dest} exists and is not an empty folder. Init changed nothing.")

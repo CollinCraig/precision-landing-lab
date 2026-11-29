@@ -261,6 +261,82 @@ class LearnCliTests(unittest.TestCase):
                         self.assertTrue(learn_cli.inside_platform(target), target)
                     self.assertFalse(learn_cli.inside_platform(root / "outside" / "pilot"))
 
+    def refuses(self, target, text):
+        with no_writes(self):
+            code, out = learn("--pilot", str(target), "init")
+        self.assertEqual(code, 1, (target, out))
+        self.assertIn(text, out)
+
+    def test_damaged_record_cannot_hide_a_checkout(self):
+        """Review round 2, finding 3: Git omits a checkout whose record is missing or points elsewhere."""
+        def missing(admin, root):
+            shutil.move(str(admin), str(root / "_dropped-record"))  # Git now lists no such checkout
+
+        def misdirected(admin, root):
+            (admin / "gitdir").write_bytes(os.fsencode(root / "elsewhere" / ".git") + b"\n")
+
+        for damage in (missing, misdirected):
+            for label in ("git", "git before 2.36"):
+                with self.subTest(damage.__name__, git=label), tempfile.TemporaryDirectory() as root:
+                    root = Path(root).resolve()
+                    bare, (first, _, _) = self.bare_with_checkouts(root)
+                    hidden = root / "hidden"
+                    git(bare, "worktree", "add", "-q", "--detach", str(hidden), "HEAD")
+                    damage(bare / "worktrees" / "hidden", root)
+                    runner = old_git(learn_cli.git) if label != "git" else learn_cli.git
+                    with patch.object(learn_cli, "PLATFORM_ROOT", first), patch.object(learn_cli, "git", runner):
+                        for target in (hidden / "pilot", hidden / "deeper" / "pilot"):
+                            self.refuses(target, "inside the Git checkout")
+                    self.assertFalse((hidden / "pilot").exists())
+
+    def test_separate_git_directory_named_dot_git(self):
+        """A separate Git directory named `.git`: Git guesses its parent as the main checkout."""
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root).resolve()
+            main, common, linked = root / "main", root / "store" / ".git", root / "linked"
+            common.parent.mkdir()
+            git(root, "init", "-q", "-b", "main", f"--separate-git-dir={common}", str(main))
+            git(main, "-c", "user.name=t", "-c", "user.email=t" + "@noreply" + ".invalid", "commit", "-q",
+                "--allow-empty", "-m", "seed")
+            git(main, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+            for runner in (learn_cli.git, old_git(learn_cli.git)):
+                with patch.object(learn_cli, "PLATFORM_ROOT", linked), patch.object(learn_cli, "git", runner):
+                    for target in (main / "pilot", main / "deeper" / "pilot", root / "store" / "pilot"):
+                        self.refuses(target, "Stop.")
+                    self.assertFalse((main / "pilot").exists())
+
+    def test_failed_discovery_in_a_checkout_with_git_metadata_refuses(self):
+        """A Git pointer that Git cannot read: before, init treated the platform as having no repository."""
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root).resolve()
+            platform = root / "platform"
+            platform.mkdir()
+            (platform / ".git").write_bytes(b"gitdir: " + os.fsencode(root / "missing-store") + b"\n")
+            with patch.object(learn_cli, "PLATFORM_ROOT", platform):
+                self.refuses(root / "outside" / "pilot", "Cannot list every checkout")
+            self.assertFalse((root / "outside").exists())
+
+    def test_init_refuses_inside_any_git_repository_or_unreadable_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root).resolve()
+            other = root / "other"
+            other.mkdir()
+            git(other, "init", "-q")
+            self.refuses(other / "sub" / "pilot", "inside the Git checkout or Git directory")
+            bare = root / "bare.git"
+            git(root, "init", "-q", "--bare", str(bare))
+            self.refuses(bare / "pilot", "inside the Git checkout or Git directory")
+            if os.geteuid() != 0:  # root ignores folder permissions
+                locked = root / "locked"
+                locked.mkdir()
+                locked.chmod(0)
+                try:
+                    self.refuses(locked / "pilot", "Cannot check the destination")
+                finally:
+                    locked.chmod(0o700)
+            code, out = learn("--pilot", str(root / "free" / "pilot"), "init")
+            self.assertEqual(code, 0, out)  # outside every repository: init works
+
     def test_no_writes_catches_a_write_before_the_guard(self):
         """Self-test: a mutation that writes before the guard must fail the refusal tests."""
         real_guard = learn_cli.inside_platform
