@@ -52,7 +52,7 @@ This is for the script that you wrote yourself. The folder can be `lua/landing` 
 6. Change your script. Then type `scripting restart` in MAVProxy. SITL loads the new script without a new start.
 7. Type `exit` in MAVProxy. Then stop SITL with Ctrl-C in the first terminal.
 
-When the script flies the way you want, measure it: `python3 -m lab.sweep --lua lua/landing` runs it over the 100 registered seeds with wind and faults (`docs/sweep.md`). The sweep copies your scripts once and flies the copies. It counts a run for your controller only when the script took control; a script that only loads is recorded as a baseline run.
+When the script flies the way you want, measure it: `python3 -m lab.sweep --lua lua/landing` runs it over the 100 registered seeds with wind and faults (`docs/sweep.md`). The sweep copies your scripts once and flies the copies. It counts a run for your controller only when it saw GUIDED mode in flight; a script that only loads is recorded as a baseline run. The sweep cannot yet tell who asked for GUIDED (known limit B5 in `docs/follow-ups.md`).
 
 ## Things that go wrong
 

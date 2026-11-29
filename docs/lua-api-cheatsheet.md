@@ -79,7 +79,7 @@ Copter mode numbers: 0 STABILIZE, 3 AUTO, 4 GUIDED, 5 LOITER, 6 RTL, 9 LAND, 17 
 
 - `param:get("SCR_USER1")` and `param:get("SCR_USER2")`: in a sweep, the pad centre's distance north and east of home, in metres. This is simulator truth.
 - A text message that starts with `PLL-ABORT`, sent after arming, tells the sweep that your script chose to abort. The run gets the class `abort` unless a crash or a time limit ranks first. The record keeps your abort text in `outcome.observed` in every case.
-- The sweep records a run for your controller only when your script took control: GUIDED mode while armed and airborne, before the touchdown (proposed, D-052). A script that loads but never takes over is a baseline run.
+- The sweep records a run for your controller only when your script took control: GUIDED mode while armed and airborne, before the touchdown (proposed, D-052). A script that loads but never takes over is a baseline run. The rule sees the mode, not who asked for it (known limit B5, `docs/follow-ups.md`).
 - The sweep scores the touchdown from simulator truth. It never reads anything your script reports about its own accuracy.
 
 ## Traps that cost people an afternoon

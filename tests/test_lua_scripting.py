@@ -26,10 +26,8 @@ def tracked(path):
 
 class LandingFolderTests(unittest.TestCase):
     def test_the_landing_folder_holds_only_its_readme(self):
+        """Asked of the Git index only. No test opens the README or any other file of the owner's folder."""
         self.assertEqual(tracked(LANDING), ["lua/landing/README.md"])
-        text = (LANDING / "README.md").read_text()
-        for phrase in ("Collin", "by hand", "No agent writes", "docs/lua-api-cheatsheet.md", "docs/lua-scripting.md"):
-            self.assertIn(phrase, text)
 
     def test_git_ignores_scripts_in_the_landing_folder(self):
         """The owner's script belongs to his repository. A copy dropped here must never be committed."""
