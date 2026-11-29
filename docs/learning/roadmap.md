@@ -6,6 +6,7 @@ This roadmap is what to study for each milestone, and in what order.
 
 - Take one study step per session; each one is 30–60 minutes. When you stop, jot two lines: what you did, and what's next.
 - For M1, follow `docs/learning/m1-sessions.md` instead. The M1 session guide starts with a manual simulator flight, and the milestone reading below is optional for M1. For later milestones the plan is to study before you start your piece, but that rule is still under review.
+- M1.5 (truth-mode landing, D-049) sits between M1 and M2. It has no study list of its own yet; see `docs/milestones.md` for its scope.
 - The check-yourself questions are there to find gaps. Answer them from what you learned, not by searching the code.
 - If a resource is too hard, skip it and come back after the next step.
 
