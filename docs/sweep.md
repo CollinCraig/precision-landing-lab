@@ -21,7 +21,7 @@ On WSL the sweep command is:
 SITL_BIN_SHA256="$(cat local/sitl-bin.sha256)" PYTHONPATH=~/m1-pkgs python3 -m lab.sweep
 ```
 
-One run takes 12 to 13 s on the development PC, at ten times real speed. Useful options:
+One run takes 12 to 13 s on the development PC, at ten times real speed. The full 100 runs took 21 minutes there. Useful options:
 
 | Option | Meaning |
 |---|---|
@@ -123,13 +123,26 @@ The touchdown is the first truth sample below 0.10 m after the descent began. To
 
 `python3 -m lab.sweep_plot <sweep folder>` writes into `<sweep folder>/plots/`:
 
-- `touchdown-dispersion.png` and `.svg`: every true touchdown point relative to the pad centre, coloured and shaped by the injected fault, with the pad circle and two CEP circles.
+- `touchdown-dispersion.png` and `.svg`: every true touchdown point relative to the pad centre, coloured and shaped by the injected fault, with the pad circle and two CEP circles. When some touchdowns are far from the pad, a second panel shows the area near the pad and says how many points are outside it.
 - `failure-taxonomy.png` and `.svg`: the number of runs in each outcome class, split by injected fault.
 - `summary.md` and `runs.csv`: the same numbers as text, with one row for every run.
 
 Definitions: **CEP50** and **CEP95** are the radii, centred on the pad centre, that contain 50 % and 95 % of the observed touchdowns. They are plain percentiles of the radial error with linear interpolation; no distribution is assumed. They include every run that touched down, whatever its class, and the table says how many runs did not. The on-pad rate comes with a 95 % Wilson interval. The tables need only Python; the pictures need matplotlib, which is in `requirements-m1.lock`.
 
 Unit tests use synthetic fixture data only. Those records carry `"synthetic": true`, and the plotter then writes "SYNTHETIC FIXTURE DATA" on every output.
+
+## First baseline sweep (2026-11-29, equipment check)
+
+The first full run of `dev-sweep-v1` flew the baseline on WSL2 with a local SITL build, so it is an equipment check and not evidence (D-046). All 100 seeds ran in 21 minutes.
+
+| Outcome | Runs | Notes |
+|---|---|---|
+| landed on pad | 86 | 95 % Wilson interval of the rate: 0.78 to 0.92 |
+| landed off pad | 7 | 0.26 to 1.9 m from the centre |
+| failsafe | 6 | All six had a GPS loss. ArduPilot's EKF failsafe took over and the vehicle came down 8 to 21 m from the pad. |
+| timeout | 1 | A GPS glitch run that touched down 2.2 m away and did not disarm inside the limit. |
+
+CEP50 was 0.12 m and CEP95 was 8.2 m: the six failsafe landings set the tail. No run crashed, and none failed for an infrastructure reason. These numbers describe ArduPilot's own LAND under this suite. They are not a result for the owner's controller, and repeats of a seed differ by a few centimetres.
 
 ## With your own Lua controller
 
@@ -146,6 +159,6 @@ These conventions are proposals (D-050). `lua/landing/README.md` and `docs/lua-a
 
 - Runs are not bit-exact. Faults are switched over MAVLink, so their timing moves by a few hundredths of a simulated second between repeats of the same seed. The conditions are exact; the trajectory is close.
 - The wind model, the sensor faults and the vehicle are ArduPilot's SITL models. Nothing here says how a real aircraft behaves.
-- The baseline lands under ArduPilot's own position controller with perfect simulated GPS, so its touchdown error is small. That is a property of the baseline, not a target the platform sets.
+- The baseline lands under ArduPilot's own position controller with a noise-free simulated GPS, so its touchdown error is small whenever the GPS works. That is a property of the baseline, not a target the platform sets.
 - One simulator at a time for each port. Two sweeps on one computer need two ports.
 - A full sweep keeps about 500 MB of dataflash logs. Move old sweep folders away when they are no longer needed.

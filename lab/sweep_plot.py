@@ -142,46 +142,70 @@ def _titles(fig, stats, what):
     fig.text(0.02, 0.915, f"{title}. {sub}.", fontsize=9, color="#b3261e" if stats["synthetic"] else INK2, va="top")
 
 
-def plot_dispersion(stats, out):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+def _draw_dispersion(ax, stats, reach, title):
+    """Draw the pad, the CEP circles and the touchdown points on one axes, out to `reach` metres."""
     from matplotlib.patches import Circle
 
-    fig, ax = plt.subplots(figsize=(7.2, 7.6), dpi=160)
-    fig.subplots_adjust(left=0.11, right=0.97, bottom=0.14, top=0.86)
     _style(ax)
     ax.grid(color=GRID, linewidth=0.8)
     pad = stats["pad_radius_m"]
-    reach = max([pad * 1.6] + [v * 1.15 for v in (stats["max_radial_m"], stats["cep95_m"]) if v])
     ax.add_patch(Circle((0, 0), pad, facecolor="#f3f3f3", edgecolor=AXIS, linewidth=1.2, zorder=1))
-    ax.annotate(f"pad, {pad:g} m", (0, -pad), xytext=(0, -6), textcoords="offset points",
-                ha="center", va="top", fontsize=8, color=INK2)
+    if pad > reach * 0.12:  # label the pad only where the circle is large enough to read
+        ax.annotate(f"pad, {pad:g} m", (0, -pad), xytext=(0, -6), textcoords="offset points",
+                    ha="center", va="top", fontsize=8, color=INK2)
     ax.plot([0], [0], marker="+", color=INK2, markersize=9, zorder=2)
     for key, style, angle in (("cep50_m", (0, (4, 3)), 45), ("cep95_m", (0, (1, 2)), 135)):
         radius = stats[key]
-        if radius:
+        if radius and reach * 0.12 < radius < reach * 1.4:
             ax.add_patch(Circle((0, 0), radius, fill=False, edgecolor=INK, linewidth=1.3, linestyle=style, zorder=3))
             x, y = radius * math.cos(math.radians(angle)), radius * math.sin(math.radians(angle))
-            ax.annotate(f"{key[:5].upper()} {radius:.2f} m", (x, y), xytext=(4 if x > 0 else -4, 4),
-                        textcoords="offset points", ha="left" if x > 0 else "right", fontsize=8.5, color=INK,
-                        bbox=dict(facecolor="white", edgecolor="none", pad=1.0, alpha=0.85), zorder=6)
+            if abs(x) < reach and abs(y) < reach:
+                ax.annotate(f"{key[:5].upper()} {radius:.2f} m", (x, y), xytext=(4 if x > 0 else -4, 4),
+                            textcoords="offset points", ha="left" if x > 0 else "right", fontsize=8.5, color=INK,
+                            bbox=dict(facecolor="white", edgecolor="none", pad=1.0, alpha=0.85), zorder=6)
     for kind in FAULT_KINDS:
         colour, marker, label = FAULT_STYLE[kind]
         chosen = [(e, n) for e, n, r in stats["points"] if r["conditions"]["fault"]["kind"] == kind]
         if chosen:
             ax.scatter([e for e, _ in chosen], [n for _, n in chosen], s=46, marker=marker, color=colour,
-                       edgecolors="white", linewidths=1.0, label=f"{label} ({len(chosen)})", zorder=5)
+                       edgecolors="white", linewidths=1.0, label=f"{label} ({len(chosen)})", zorder=5,
+                       clip_on=True)
     ax.set_xlim(-reach, reach)
     ax.set_ylim(-reach, reach)
     ax.set_aspect("equal")
     ax.set_xlabel("east of the pad centre (m)", color=INK2, fontsize=9)
-    ax.set_ylabel("north of the pad centre (m)", color=INK2, fontsize=9)
-    if stats["points"]:
-        ax.legend(title="injected fault", loc="upper center", bbox_to_anchor=(0.5, -0.09), ncol=4, frameon=False,
-                  fontsize=8.5, title_fontsize=8.5, labelcolor=INK2, handletextpad=0.3, columnspacing=1.4)
+    ax.set_title(title, fontsize=9.5, color=INK, loc="left", pad=8)
+
+
+def plot_dispersion(stats, out):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    pad = stats["pad_radius_m"]
+    reach = max([pad * 1.6] + [v * 1.15 for v in (stats["max_radial_m"], stats["cep95_m"]) if v])
+    near = pad * 2.4
+    inside = sum(1 for e, n, _ in stats["points"] if abs(e) <= near and abs(n) <= near)
+    two = reach > near * 1.5  # far touchdowns hide the pad: add a second panel near the pad
+    if two:
+        fig, (wide, close) = plt.subplots(1, 2, figsize=(12.4, 7.2), dpi=160)
+        fig.subplots_adjust(left=0.07, right=0.98, bottom=0.16, top=0.80, wspace=0.16)
+        _draw_dispersion(wide, stats, reach, f"All {stats['touchdowns']} touchdowns")
+        _draw_dispersion(close, stats, near, f"Near the pad: {inside} of {stats['touchdowns']} touchdowns "
+                                             f"({stats['touchdowns'] - inside} are outside this panel)")
+        wide.set_ylabel("north of the pad centre (m)", color=INK2, fontsize=9)
+        legend_ax, anchor = wide, (1.08, -0.11)
     else:
-        ax.text(0, reach * 0.5, "no touchdown in this sweep", ha="center", color=INK2, fontsize=10)
+        fig, wide = plt.subplots(figsize=(7.2, 7.6), dpi=160)
+        fig.subplots_adjust(left=0.11, right=0.97, bottom=0.14, top=0.83)
+        _draw_dispersion(wide, stats, reach, f"All {stats['touchdowns']} touchdowns")
+        wide.set_ylabel("north of the pad centre (m)", color=INK2, fontsize=9)
+        legend_ax, anchor = wide, (0.5, -0.09)
+    if stats["points"]:
+        legend_ax.legend(title="injected fault", loc="upper center", bbox_to_anchor=anchor, ncol=4, frameon=False,
+                         fontsize=8.5, title_fontsize=8.5, labelcolor=INK2, handletextpad=0.3, columnspacing=1.4)
+    else:
+        wide.text(0, reach * 0.5, "no touchdown in this sweep", ha="center", color=INK2, fontsize=10)
     _titles(fig, stats, f"Touchdown dispersion: true touchdown point of {stats['touchdowns']} of {stats['runs']} runs")
     for suffix in ("png", "svg"):
         fig.savefig(out / f"touchdown-dispersion.{suffix}", facecolor="white")
