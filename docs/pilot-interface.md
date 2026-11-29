@@ -1,6 +1,6 @@
 # Pilot interface
 
-Procedures in this repository follow ASD-STE100 Simplified Technical English.
+Safety rules and numbered setup, run and check procedures follow ASD-STE100 Simplified Technical English (D-047). The rest is plain English.
 
 This page describes how the platform runs the owner's code (D-038).
 The owner's code is in a separate repository, `landing-pilot`. The platform never contains it.

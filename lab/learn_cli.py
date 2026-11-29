@@ -1,7 +1,7 @@
 """Learning tool for the owner's pilot repository (D-038). Entry point: scripts/learn.
 
 Commands: init, status, step N, fake, listen, doctor. It never starts SITL and installs nothing.
-Messages to the owner follow ASD-STE100 Simplified Technical English.
+Messages are plain and direct: what happened and the next action (D-047).
 """
 import argparse
 import os

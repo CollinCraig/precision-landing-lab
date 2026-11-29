@@ -20,7 +20,7 @@ The exporter never replaces a `result.json` that it did not write. A run directo
 
 ## Replay it
 
-1. Copy or link `<out_dir>` to `runs/<name>/` in the repository. The `runs/` directory is ignored by git.
+1. Copy or link `<out_dir>` to `runs/<name>/` in the repository. Git ignores the `runs/` directory.
 2. Start the viewer server: `viewer/serve.sh`. The server listens on 127.0.0.1 only.
 3. Open `http://127.0.0.1:8765/viewer/index.html?run=../runs/<name>` in a browser with WebGL.
 4. Press Play. The timeline shows the events.

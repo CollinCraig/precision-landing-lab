@@ -1,6 +1,6 @@
 # Set up on Windows with WSL2 (Ubuntu 22.04)
 
-Procedures in this repository follow ASD-STE100 Simplified Technical English.
+Safety rules and numbered setup, run and check procedures follow ASD-STE100 Simplified Technical English (D-047). The rest is plain English.
 
 Use this page on Windows with WSL2 and Ubuntu 22.04. The main setup (`docs/m1-container-setup.md`) uses a pinned distrobox container on Linux. This page uses no container.
 

@@ -3,7 +3,7 @@
 Set M1_PILOT to the pilot folder, or use `scripts/learn step N`. Without M1_PILOT the
 tests are skipped, so the platform CI does not run an unfinished pilot.
 Each class is one step. The fake autopilot is the equipment: it does not prove flight safety.
-Failure messages follow ASD-STE100 Simplified Technical English.
+Failure messages are plain and direct: what failed, the evidence file and the next action (D-047).
 """
 import os
 import re

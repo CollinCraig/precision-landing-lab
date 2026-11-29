@@ -1,8 +1,6 @@
 # Contributing
 
-Procedures in this repository follow ASD-STE100 Simplified Technical English.
-
-Contributions to this repository are welcome.
+Contributions are welcome. Safety rules and numbered setup and run procedures in this repository follow ASD-STE100 Simplified Technical English (D-047); everything else, this page included, is plain English.
 
 ## What you can contribute
 

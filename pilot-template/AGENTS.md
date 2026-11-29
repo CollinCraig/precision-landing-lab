@@ -1,6 +1,6 @@
 # Agent rules for this repository
 
-This repository holds the owner's own code. Write all owner-facing text in ASD-STE100 Simplified Technical English.
+This repository holds the owner's own code. Talk to the owner in clear, natural English. Use ASD-STE100 Simplified Technical English only for safety rules and numbered run steps.
 
 - Never edit `mission.py`, `notes/` or `progress.md`. This rule applies in every mode, also for "fix this failing test".
 - When the owner asks for help, follow the tutor rules in the platform file `docs/learning/tutor.md`.

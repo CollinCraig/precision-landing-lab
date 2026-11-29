@@ -5,25 +5,41 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "pilot-template"
+# Platform pages with numbered setup, run and check procedures (D-047). Their prose is plain English.
+STE_PAGES = ("README.md", "docs/sitl-up.md", "docs/setup-wsl.md", "docs/export-flight.md",
+             "docs/learning/mastery-gate.md")
 
 
 def read(path):
     return (ROOT / path).read_text()
 
 
-def procedural_sentences(path):
-    """Yield (line, sentence) for each sentence in a learner file. Tables, headings and code blocks are skipped."""
-    in_code = False
-    for number, line in enumerate(path.read_text().splitlines(), 1):
-        text = line.strip()
-        if text.startswith("```"):
+def procedural_sentences(path, text=None):
+    """Yield (line, sentence) for each sentence that STE covers (D-047): numbered steps (with their
+    indented continuation lines) and the items of a "Safety" section. Prose, tables, headings and
+    code blocks are plain English and are skipped."""
+    in_code = in_step = in_safety = False
+    text = path.read_text() if text is None else text
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("```"):
             in_code = not in_code
             continue
-        if in_code or not text or text.startswith(("|", "#")):
+        if in_code:
             continue
-        text = re.sub(r"^([-*]|\d+\.) ", "", text)
-        text = re.sub(r"`[^`]*`", "CODE", text)
-        for sentence in re.split(r"(?<=[.!?:])\s+", text):
+        if stripped.startswith("#"):
+            in_safety = "safety" in stripped.lower()
+            in_step = False
+            continue
+        if re.match(r"\d+\. ", stripped):
+            in_step = True
+        elif not (in_step and line.startswith((" ", "\t")) and stripped):
+            in_step = False
+        if not stripped or stripped.startswith("|") or not (in_step or (in_safety and stripped[:2] in ("- ", "* "))):
+            continue
+        stripped = re.sub(r"^([-*]|\d+\.) ", "", stripped)
+        stripped = re.sub(r"`[^`]*`", "CODE", stripped)
+        for sentence in re.split(r"(?<=[.!?:])\s+", stripped):
             yield number, sentence
 
 
@@ -113,9 +129,10 @@ class LearnerTextTests(unittest.TestCase):
         self.assertIn("2 = a hint file (any of the three)", read("pilot-template/progress.md"))
         self.assertIn("(1 to 3)", read("pilot-template/progress.md"))
 
-    def test_learner_files_use_short_active_sentences(self):
+    def test_procedures_and_safety_rules_use_short_active_sentences(self):
+        """D-047: STE covers safety rules and numbered setup, run and check procedures only."""
         problems = []
-        for path in sorted(TEMPLATE.rglob("*.md")):
+        for path in sorted(TEMPLATE.rglob("*.md")) + [ROOT / page for page in STE_PAGES]:
             for number, sentence in procedural_sentences(path):
                 where = f"{path.relative_to(ROOT)}:{number}"
                 if len(sentence.split()) > 20:
@@ -188,6 +205,14 @@ class LearnerTextTests(unittest.TestCase):
         for text in allowed:
             self.assertEqual(unsupervised_sitl_starts(text), [], text)
         self.assertTrue(unsupervised_sitl_starts("Usage: scripts/sitl-up [options]", markdown=False))
+
+    def test_the_ste_check_covers_steps_and_safety_rules_only(self):
+        long = "Start the supervisor in the first terminal and keep that terminal open while the simulator runs for the whole session today."
+        page = (f"# Guide\n\n{long}\n\n1. Do one thing.\n2. {long}\n   {long}\n\n- {long}\n\n"
+                f"## Safety\n\n- {long}\n\n## Notes\n\n- {long}\n")
+        lines = sorted({number for number, sentence in procedural_sentences(None, page)
+                        if len(sentence.split()) > 20})
+        self.assertEqual(lines, [6, 7, 13])  # step 2, its continuation, the safety rule; never prose or notes
 
     def test_the_sentence_check_finds_long_and_passive_sentences(self):
         self.assertTrue(PASSIVE.search("A command can be refused."))
