@@ -110,7 +110,10 @@ atomically after closing the tlog; an unfinished run is invalid.
 rule first, then exits 3 with `INVALID: equipment check ...`, also when the
 mission reported success. A validator that predates this rule also rejects such
 a manifest (`container` must be a string). Schema version 1 is unchanged for
-container runs: every manifest with a real container digest validates as before.
+container runs, with one exception: the host name `equipment-check` is now
+reserved. A container manifest with that host and a real digest was valid
+before; `plv` now rejects it. Every other manifest with a real container
+digest validates as before.
 
 This is a provenance contract, not a sandbox: the validator cannot prove that
 a producer concealed no input or that uninspected files were never read.
