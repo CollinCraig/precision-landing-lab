@@ -1,68 +1,57 @@
 # Primer 01: a mission is a state machine
 
-Read this page once, in about 10 minutes. It gives the ideas for M1. It gives no code.
+This takes about 10 minutes to read once. It covers the ideas behind M1 and gives no code.
 
 ## The picture
 
-Your code is a pilot who cannot see the aircraft. The pilot only reads messages.
-The autopilot flies the aircraft. Your code asks. The autopilot answers.
-The answer is not the same as the result.
+Think of your code as a pilot who can't see the aircraft and only reads messages. The autopilot does the flying. Your code asks for things, the autopilot answers, and the answer is not the same thing as the result.
 
 ## Idea 1: a request is not a state
 
-Your code sends a request, for example "arm". The autopilot sends a COMMAND_ACK.
-The ACK means: "I got the request" or "I refuse the request". It does not mean "the motors are on".
-The state changes later. A later HEARTBEAT shows the state.
+When your code sends a request such as "arm", the autopilot replies with a COMMAND_ACK. That ACK means "I got your request" or "I refuse it". It doesn't mean the motors are running. The state changes later, and a later HEARTBEAT is what shows it.
 
-- Request: your command.
-- Answer: COMMAND_ACK. Read its `result`. Result 0 is ACCEPTED. Other numbers are refusals or delays.
-- Proof: a later message that shows the new state.
+So there are three separate things to keep apart:
 
-Your code moves to the next state only after the proof.
+- **Request:** your command.
+- **Answer:** the COMMAND_ACK. Read its `result`: 0 is ACCEPTED, other values are refusals or delays.
+- **Proof:** a later message that shows the new state.
+
+Move to the next state only once you have the proof.
 
 ## Idea 2: alive is not ready
 
-A HEARTBEAT shows that the autopilot is alive. In the first real flight, the heartbeat said STANDBY
-for the first 40 seconds. In that time the autopilot refused to arm.
-It needed a GPS fix and an EKF that uses the GPS. The EKF is the estimator that calculates position.
-Without a position estimate, GUIDED flight is not safe. The autopilot refuses to arm.
+A HEARTBEAT tells you the autopilot is alive, nothing more. In the first real flight, the heartbeat said STANDBY for about 40 seconds, and during that time the autopilot refused to arm. It was waiting for a GPS fix and for the EKF (the estimator that works out position) to start using it. Without a position estimate, GUIDED flight isn't safe, so the autopilot won't arm.
 
-The refusal had two visible signs:
+That refusal showed up in two places:
 
-- A COMMAND_ACK with a result that was not 0.
-- A STATUSTEXT line such as `Arm: Need Position Estimate`.
+- a COMMAND_ACK whose result was not 0, and
+- a STATUSTEXT line such as `Arm: Need Position Estimate`.
 
-Your code must find out for itself when the autopilot is ready. See `hints/step-1/`.
+Working out when the autopilot is actually ready is part of your job. `hints/step-1/` helps if you get stuck.
 
 ## Idea 3: every wait has a time limit
 
-Telemetry can stop. The autopilot can refuse a command. A state can never arrive.
-If your code waits with no limit, it waits for ever.
-Give each wait its own time limit. The platform gives the limits in `budgets`. `API.md` lists them.
-When a limit ends, report a failure. Name the state in the failure detail.
+Telemetry can stop. The autopilot can refuse a command. A state you're waiting for may never arrive. A wait with no limit just waits forever, so give each wait its own limit. The platform provides them in `budgets`, and `API.md` lists them. When a limit runs out, report a failure and name the state in the failure detail.
 
 ## Idea 4: units and thresholds
 
-`GLOBAL_POSITION_INT.relative_alt` is in millimetres. It is the height above the home point.
-Do not test for exactly 5.0 m. The aircraft never stops at one exact number.
-Use a band. The tests use at least 4.75 m.
+`GLOBAL_POSITION_INT.relative_alt` is the height above the home point, in millimetres. Don't test for exactly 5.0 m: the aircraft never sits on one exact number. Use a band instead. The tests accept 4.75 m and above.
 
 ## The nine states
 
 CONNECT, WAIT_READY, SET_GUIDED, ARM, TAKEOFF, CLIMB, HOLD, LAND, WAIT_DISARM.
-The platform gives this list. The design of each state is your work.
+The platform gives you this list. How each state works is up to you.
 
 ## What you see when you run
 
-The tool prints every ACK and every STATUSTEXT to `mission.stderr`. The reason comes before the ACK. Example lines:
+The tool prints every ACK and every STATUSTEXT to `mission.stderr`, and the reason shows up before the ACK. For example:
 
     [  3.20s] [send] COMMAND_LONG 400 (1,)
     [  3.25s] [text] STATUSTEXT severity=3 text='Arm: Need Position Estimate'
     [  3.25s] [ack] COMMAND_ACK command=400 result=4 (FAILED)
 
-The text differs with the cause. The fake uses `PreArm: Compass not healthy` for the fault `arm_denied`.
-Read these lines first when a test fails. `API.md` lists all names and fault names.
+The text depends on the cause. For the fault `arm_denied`, the fake autopilot says `PreArm: Compass not healthy`. When a test fails, read these lines first. `API.md` lists all the names and fault names.
 
 ## Time
 
-In M1 you measure the hold with the wall clock. SITL runs at speed 1 in M1.
+In M1 you time the hold with the wall clock. SITL runs at speed 1 in M1, so wall time and simulated time match.

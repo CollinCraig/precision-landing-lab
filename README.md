@@ -1,12 +1,12 @@
 # Precision Landing Lab
 
-An autonomous copter finds a rooftop vertiport pad in simulation and lands on it, or it safely aborts and goes around. The lab is built around Advanced Air Mobility (AAM) and around one idea: show measured results, safe aborts and honest limits.
+A simulated copter has to find a rooftop vertiport pad and land on it. When a landing isn't safe, it has to abort and go around instead. The lab is built around Advanced Air Mobility (AAM), and it holds itself to one rule: publish what was measured, show the aborts as well as the landings, and say plainly where things fall short.
 
-Procedures in this repository follow ASD-STE100 Simplified Technical English.
+Safety rules and numbered setup and run procedures follow ASD-STE100 Simplified Technical English, because those are the steps someone follows with the simulator or hardware running. Everything else, this page included, is plain English.
 
-## Status (honest)
+## Where it stands
 
-Early. Milestone M1 (first flight) is in progress.
+It's early. Milestone M1, the first flight, is in progress.
 
 | Works now | Not yet |
 |---|---|
@@ -16,15 +16,15 @@ Early. Milestone M1 (first flight) is in progress.
 | Learner package: `scripts/learn init`, step tests, hints, mastery gate | Any measured landing accuracy |
 | Rust run validator (`plv`) and CI | |
 
-No landing-accuracy numbers are published until they come from pre-registered, held-out seeds (see `docs/plan/landing-lab-plan-v2.md`, section 7).
+There are no landing-accuracy numbers yet. There won't be until they come from pre-registered, held-out seeds (`docs/plan/landing-lab-plan-v2.md`, section 7).
 
 ## Who wrote what
 
-This repository is the **platform**. An AI agent team (Claude and Codex models) builds it, and Collin Craig directs and reviews it. Agent commits use an agent identity, for example `Landing Lab Agent (claude-sonnet-5-5)`. Each task and its review rounds are listed in `docs/evals/agent-team-log.md`.
+This repository is the **platform**. A team of AI agents (Claude and Codex models) builds it, and Collin Craig directs and reviews the work. Agent commits carry an agent identity such as `Landing Lab Agent (claude-sonnet-5-5)`, and `docs/evals/agent-team-log.md` lists each task with its review rounds.
 
-Note on older history: before 2026-11-11 (decision D-036), agent commits used Collin's name. Commits under his name before that date therefore include agent-written changes. From 2026-11-11 on, agents commit only under an agent identity.
+One caveat about older history: until 2026-11-11 (decision D-036), agent commits went out under Collin's name, so some of his commits from before that date contain agent-written changes. Since then, agents commit only under an agent identity.
 
-Collin's **own** autonomy code lives in a separate repository, `landing-pilot`: the mission state machine, frame chain, estimator and abort logic. He writes it himself, without AI-written solutions. It becomes public with its first flight.
+Collin's **own** autonomy code lives in a separate repository, `landing-pilot`: the mission state machine, the frame chain, the estimator and the abort logic. He writes it himself, without AI-written solutions, and it goes public with its first flight.
 
 ## Architecture
 
@@ -34,7 +34,7 @@ Details: `docs/architecture.md`, `docs/pilot-interface.md`.
 
 ## Try it
 
-Requirements: Linux, distrobox with an Ubuntu container, an ArduPilot Copter 4.7.2 SITL build. Setup: `docs/m1-container-setup.md`. Windows with WSL2 (equipment checks only): `docs/setup-wsl.md`.
+You need Linux, distrobox with an Ubuntu container, and an ArduPilot Copter 4.7.2 SITL build; `docs/m1-container-setup.md` covers the setup. On Windows, WSL2 works for equipment checks only (`docs/setup-wsl.md`).
 
 1. Start SITL under the power supervisor: `python3 -m lab.supervise -- scripts/sitl-up` (see `docs/sitl-up.md`). It starts SITL only on wall power and stops it when AC power is lost.
 2. Connect MAVProxy: `mavproxy.py --master udpin:127.0.0.1:14550`.
@@ -47,6 +47,7 @@ Requirements: Linux, distrobox with an Ubuntu container, an ArduPilot Copter 4.7
 - Milestones: `docs/milestones.md`
 - Decision log: `docs/decisions.md`
 - Upstream problems found by the lab: `docs/upstream-candidates.md`
+- Open follow-ups: `docs/follow-ups.md`
 
 ## License
 
