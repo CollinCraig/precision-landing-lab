@@ -4,6 +4,8 @@ use json::Value;
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 type R<T> = Result<T, String>;
 type Object = BTreeMap<String, Value>;
+/// Manifest host of a run without a container. Such a run is never M1 evidence.
+pub const EQUIPMENT_HOST: &str = "equipment-check";
 
 fn object<'a>(v: &'a Value, keys: &[&str], at: &str) -> R<&'a Object> {
     let Value::Object(o) = v else {
@@ -141,10 +143,28 @@ pub fn check(dir: &Path) -> R<bool> {
         "manifest.versions",
     )?;
     string(&versions["ardupilot"], "manifest.versions.ardupilot")?;
-    let image = string(&versions["container"], "manifest.versions.container")?;
-    let digest = image.rsplit_once("@sha256:").map(|(_, d)| d);
-    if !digest.is_some_and(|d| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit())) {
-        return Err("manifest.versions.container: require image@sha256:<64 hex>".into());
+    let host = string(&m["host"], "manifest.host")?;
+    // An equipment check (no container) records no digest and the reserved host. It is checked
+    // like any run, then refused: it is never M1 evidence (docs/run-format-m1.md).
+    let equipment = matches!(versions["container"], Value::Null);
+    if equipment {
+        if host != EQUIPMENT_HOST {
+            return Err("manifest.versions.container: null requires host equipment-check".into());
+        }
+    } else {
+        let image = string(&versions["container"], "manifest.versions.container")?;
+        let digest = image.rsplit_once("@sha256:").map(|(_, d)| d);
+        if !digest.is_some_and(|d| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit())) {
+            return Err("manifest.versions.container: require image@sha256:<64 hex>".into());
+        }
+        if digest.is_some_and(|d| d.bytes().all(|c| c == b'0')) {
+            return Err("manifest.versions.container: a digest of zeros is not an image".into());
+        }
+        if host == EQUIPMENT_HOST {
+            return Err(
+                "manifest.host: equipment-check is reserved for runs without a container".into(),
+            );
+        }
     }
     let git = object(&m["git"], &["commit", "dirty"], "manifest.git")?;
     let commit = string(&git["commit"], "manifest.git.commit")?;
@@ -152,7 +172,6 @@ pub fn check(dir: &Path) -> R<bool> {
         return Err("manifest.git.commit: require full 40/64 hex hash".into());
     }
     boolean(&git["dirty"], "manifest.git.dirty")?;
-    string(&m["host"], "manifest.host")?;
     let start = uint(&m["started_unix_us"], "manifest.started_unix_us")?;
     if start == 0 {
         return Err("manifest.started_unix_us: must be positive".into());
@@ -293,6 +312,13 @@ pub fn check(dir: &Path) -> R<bool> {
         )
     {
         return Err("flight.tlog: empty evidence allowed only for pre-telemetry failure".into());
+    }
+    if equipment {
+        let outcome = reason.unwrap_or("success");
+        return Err(format!(
+            "equipment check (no container, host equipment-check), not M1 evidence; \
+             the rest of the run is consistent (reported: {outcome})"
+        ));
     }
     Ok(success)
 }

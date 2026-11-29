@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -318,6 +319,36 @@ assert json.loads(sys.stdin.readline()) == {"recorded":True}
             self.assertEqual(result["failure_reason"]["code"], code)
             checked = subprocess.run([plv, "check", str(path)], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+        # Review round 2, finding 4: an equipment check is refused, even when the pilot reports success.
+        equipment = dict(metadata("plv_equipment"), host="equipment-check")
+        equipment["versions"] = dict(equipment["versions"], container=None)
+        path, result = run(self.root, equipment, [sys.executable, "-u", "-c", RECEIVE_TWO + SUCCESS],
+                           factory=lambda _: Fake([packet(0), packet(33)]))
+        self.assertTrue(result["success"])
+        checked = subprocess.run([plv, "check", str(path)], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 3, checked.stdout + checked.stderr)
+        self.assertIn("INVALID: equipment check", checked.stderr)
+
+    def test_equipment_check_records_no_container_digest(self):
+        """Review round 2, finding 4: a run without a container must not record a digest."""
+        base = ["--runs", str(self.root), "--seed", "0", "--scenario", "synthetic", "--mode", "offline",
+                "--input-source", "runner", "--input-source", "autopilot", "--ardupilot-version", "synthetic"]
+        refuse = WallPowerGuard(lambda: ACState.UNKNOWN)
+        with patch("lab.run.WallPowerGuard", return_value=refuse), patch("builtins.print"):
+            self.assertEqual(main(base + ["--run-id", "equipment", "--equipment-check", "--", "unused"]), 1)
+        manifest = json.loads((self.root / "equipment/manifest.json").read_text())
+        self.assertIsNone(manifest["versions"]["container"])
+        self.assertEqual(manifest["host"], "equipment-check")
+        zeros = "no-container-wsl-equipment-check@sha256:" + "0" * 64
+        for extra in (["--container", zeros], ["--container", "x@sha256:" + "a" * 64, "--equipment-check"], []):
+            with self.subTest(extra=extra), patch("lab.run.WallPowerGuard", return_value=refuse), \
+                    patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as caught:
+                main(base + ["--run-id", "refused"] + extra + ["--", "unused"])
+            self.assertEqual(caught.exception.code, 2)
+        self.assertFalse((self.root / "refused").exists())
+        for change in (dict(host="equipment-check"), dict(versions={"ardupilot": "x", "container": None})):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                run(self.root, dict(metadata("bad"), **change), ["unused"], factory=lambda _: Fake())
 
 
 if __name__ == "__main__":

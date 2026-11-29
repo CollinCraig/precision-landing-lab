@@ -15,7 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .link import Connection, Evidence, RECEIVE_TYPES, RunFailure, open_link
+from .link import Connection, EQUIPMENT_HOST, Evidence, RECEIVE_TYPES, RunFailure, open_link
 from .pilot_api import PROFILES, pilot_command
 from . import power as _power
 from .power import WallPowerGuard
@@ -258,7 +258,7 @@ def run(root, metadata, command, *, endpoint="udpin:127.0.0.1:14550",
             close_guard = getattr(guard, "close", None)
             if close_guard is not None:
                 try:
-                    close_guard()  # stops a power reader helper (WSL)
+                    close_guard()  # stops a power reader helper (WSL) and confirms that it stopped
                 except Exception as exc:
                     # Keep the original failure (for example ac_lost) and add the cleanup failure.
                     note = f"Guard close: {exc}"
@@ -293,7 +293,11 @@ def main(argv=None):
     parser.add_argument("--mode", choices=("truth", "camera", "offline"), required=True)
     parser.add_argument("--input-source", action="append", choices=("runner", "autopilot", "truth", "camera"), required=True)
     parser.add_argument("--ardupilot-version", required=True)
-    parser.add_argument("--container", required=True)
+    image = parser.add_mutually_exclusive_group(required=True)
+    image.add_argument("--container", help="the image that runs SITL and the runner, as image@sha256:<digest>")
+    image.add_argument("--equipment-check", action="store_true",
+                       help="no container (for example native WSL): record no image digest and the host "
+                            f"{EQUIPMENT_HOST!r}. plv refuses such a run as M1 evidence")
     parser.add_argument("--endpoint", default="udpin:127.0.0.1:14550")
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--pilot", help="folder with the owner's mission.py (D-038)")
@@ -313,8 +317,10 @@ def main(argv=None):
     if not command:
         parser.error("use --pilot <folder>, or give a mission child command after --")
     metadata = dict(run_id=args.run_id, seed=args.seed, scenario={"name": args.scenario}, mode=args.mode,
-                    input_sources=args.input_source, versions={"ardupilot": args.ardupilot_version, "container": args.container},
-                    git=provenance(), host=socket.gethostname())
+                    input_sources=args.input_source,
+                    versions={"ardupilot": args.ardupilot_version,
+                              "container": None if args.equipment_check else args.container},
+                    git=provenance(), host=EQUIPMENT_HOST if args.equipment_check else socket.gethostname())
     try:
         path, result = run(args.runs, metadata, command, endpoint=args.endpoint, timeout=args.timeout,
                            guard=WallPowerGuard(), env=child_env)

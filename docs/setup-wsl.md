@@ -4,7 +4,7 @@ Procedures in this repository follow ASD-STE100 Simplified Technical English.
 
 Use this page on Windows with WSL2 and Ubuntu 22.04. The main setup (`docs/m1-container-setup.md`) uses a pinned distrobox container on Linux. This page uses no container.
 
-**Scope.** A native WSL run is an **equipment check**. It does not give v1 provenance: run format v1 needs a container image pinned by digest (`docs/run-format-m1.md`), and the SITL binary here has a local hash, not the pinned hash. Do not count a native WSL run for M1 acceptance. Do not publish it as evidence. Acceptance runs use the pinned container (`docs/m1-container-setup.md`).
+**Scope.** A native WSL run is an **equipment check**. It does not give v1 provenance: run format v1 needs a container image pinned by digest (`docs/run-format-m1.md`), and the SITL binary here has a local hash, not the pinned hash. The runner records the run as an equipment check, and `plv` refuses it as M1 evidence (D-046). Do not publish it as evidence. Acceptance runs use the pinned container (`docs/m1-container-setup.md`).
 
 This procedure was tested on 2026-11-29 from a new clone, with Git 2.34.1, Python 3.10.12, rustc 1.75.0 and Node 22.16.0.
 
@@ -118,19 +118,20 @@ MAVProxy and the runner both listen on UDP 14550. Stop MAVProxy (`exit`) before 
 ```sh
 cd ~/precision-landing-lab
 RUN_ID="wsl-check-$(date +%Y%m%d-%H%M%S)"
-ZEROS=0000000000000000000000000000000000000000000000000000000000000000
 PYTHONPATH=~/m1-pkgs python3 -m lab.run --pilot "$HOME/Projects/landing-pilot" --profile sitl \
     --runs "$HOME/lab-runs" --run-id "$RUN_ID" --seed 1 --scenario m1-sitl --mode offline \
     --input-source runner --input-source autopilot \
     --ardupilot-version "Copter-4.7.2 fb77356 local-build sha256:$(cat local/sitl-bin.sha256)" \
-    --container "no-container-wsl-equipment-check@sha256:$ZEROS" --timeout 240
+    --equipment-check --timeout 240
 validator/target/debug/plv check "$HOME/lab-runs/$RUN_ID"
 ```
 
 - The run ID must be new. The runner never changes an existing run folder.
-- The runner refuses `--container` without a digest. A native run has no image, so no real digest exists. The value above is not an image: its name says "no container, equipment check". The name stays in `manifest.json`, so a copied run folder keeps this label.
+- A native run has no container image, so no digest exists. `--equipment-check` records `"container": null` and the host `equipment-check` in `manifest.json`. A copied run folder keeps this label.
+- The runner refuses a digest of zeros. Do not invent a digest.
+- `plv` checks the run, then reports `INVALID: equipment check ...` and exits 3. This is correct: an equipment check is never M1 evidence. The end of the line shows the reported outcome.
 - The ArduPilot version records the local binary hash.
-- With the starter pilot, the run ends with `NotImplementedError: STEP 1` and `plv` reports a valid failure. This is correct until you write step 1.
+- With the starter pilot, the run ends with `NotImplementedError: STEP 1`, and `plv` shows `reported: mission_exception`. This is correct until you write step 1.
 
 ## Network
 

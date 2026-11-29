@@ -3,8 +3,11 @@
 `python -m lab.run --help` lists required provenance and child command flags.
 `--pilot <folder>` runs the owner's `mission.py` from an external folder (D-038); see
 `docs/pilot-interface.md`. Use `--pilot` or a command after `--`, not both.
-The runner never starts SITL. `--ardupilot-version` and `--container` must
-describe the actual connected build/image, not an intended version. The CLI
+The runner never starts SITL (see `lab.supervise` below). `--ardupilot-version`
+and `--container` must describe the actual connected build/image, not an intended
+version. Without a container (native WSL), use `--equipment-check` instead of
+`--container`: the manifest then records `container: null` and host
+`equipment-check`, and `plv` refuses the run as M1 evidence. The CLI
 inspects Git commit/dirty state and hostname. Declare every mission input with
 `--input-source`, including `runner` and `autopilot`. Version 1 of the accepted
 run format is unchanged. Synthetic tests use explicitly synthetic provenance.

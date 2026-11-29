@@ -88,9 +88,13 @@ atomically after closing the tlog; an unfinished run is invalid.
   provenance labels accepted structurally; this does not approve later milestones.
 - `versions`: actual ArduPilot version/build identifier and container image
   pinned as `image@sha256:<64 hex digits>`. Examples contain placeholder hashes;
-  the producer must supply real provenance. No Gazebo field exists in M1.
+  the producer must supply real provenance. A digest of 64 zeros is rejected: it
+  names no image. `container` is `null` only for an equipment check (below).
+  No Gazebo field exists in M1.
 - `git`: full 40- or 64-hex repository commit and actual boolean dirty flag.
-- `host`: runner's hostname/host identifier, not credentials.
+- `host`: runner's hostname/host identifier, not credentials. The value
+  `equipment-check` is reserved: it is required with `container: null` and
+  rejected with a container digest.
 - `started_unix_us`: positive Unix epoch microseconds, anchor for replay.
 - `input_sources`: nonempty array of `runner`, `autopilot`, `truth`, `camera`.
   Declare **all** inputs, not just emitted events. `runner` is needed for
@@ -98,6 +102,15 @@ atomically after closing the tlog; an unfinished run is invalid.
   must appear here. `camera` mode rejects any declared `truth` input or any
   event with source `truth`. Autopilot vehicle state for altitude plotting
   is permitted; simulator target estimates must be declared as `truth`.
+
+**Equipment checks are never M1 evidence (D-046).** A run without a container
+(for example native WSL, `docs/setup-wsl.md`) has no image digest. The producer
+(`lab.run --equipment-check`) records `"container": null` and
+`"host": "equipment-check"`, and invents no digest. `plv` validates every other
+rule first, then exits 3 with `INVALID: equipment check ...`, also when the
+mission reported success. A validator that predates this rule also rejects such
+a manifest (`container` must be a string). Schema version 1 is unchanged for
+container runs: every manifest with a real container digest validates as before.
 
 This is a provenance contract, not a sandbox: the validator cannot prove that
 a producer concealed no input or that uninspected files were never read.
