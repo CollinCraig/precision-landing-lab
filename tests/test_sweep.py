@@ -364,9 +364,16 @@ class RunTests(unittest.TestCase):
             sweep.sweep(data, digest, data["seeds"][:1], self.out.parent / "full", max_minutes=110, run=self.runner)
 
     def test_the_command_refuses_unknown_seeds_and_empty_lua_folders(self):
-        for arguments in (["--seed", "1"], ["--limit", "0"], ["--lua", str(ROOT / "lua" / "landing")], ["--port", "80"]):
-            done = subprocess.run([sys.executable, "-m", "lab.sweep", *arguments], cwd=ROOT, capture_output=True, text=True)
+        # Every case here stops in the argument check. None of them may reach a SITL start: the empty
+        # folder is a temporary one, never lua/landing (the owner can have a script there).
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        for arguments in (["--seed", "1"], ["--limit", "0"], ["--lua", empty.name], ["--port", "80"]):
+            done = subprocess.run([sys.executable, "-m", "lab.sweep", *arguments, "--out", str(self.out / "never")],
+                                  cwd=ROOT, capture_output=True, text=True,
+                                  env=dict(os.environ, SITL_SRC_DIR=empty.name))  # no SITL build to start
             self.assertEqual(done.returncode, 2, arguments)
+            self.assertFalse((self.out / "never").exists())
 
 
 class SourceTests(unittest.TestCase):
