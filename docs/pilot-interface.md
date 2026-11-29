@@ -70,7 +70,7 @@ python -m lab.run --pilot <folder> --profile sitl --runs <dir> --run-id <id> --s
 
 - `--pilot` starts `python -m lab.mission_child --pilot <folder>`. The runner adds the platform folder to `PYTHONPATH`.
 - `--pilot` and a command after `--` exclude each other. The command form stays for equipment tests.
-- The runner never starts SITL. The wall-power guard stays on.
+- The runner never starts SITL. The wall-power guard stays on. Under WSL it reads the Windows host power (`docs/setup-wsl.md`).
 - Without the flag, the environment variables `M1_PILOT` and `M1_PROFILE` choose the folder and the profile.
 
 ## What the owner sees when something fails

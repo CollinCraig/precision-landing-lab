@@ -34,7 +34,7 @@ Details: `docs/architecture.md`, `docs/pilot-interface.md`.
 
 ## Try it
 
-Requirements: Linux, distrobox with an Ubuntu container, an ArduPilot Copter 4.7.2 SITL build. Setup: `docs/m1-container-setup.md`.
+Requirements: Linux, distrobox with an Ubuntu container, an ArduPilot Copter 4.7.2 SITL build. Setup: `docs/m1-container-setup.md`. Windows with WSL2 (equipment checks only): `docs/setup-wsl.md`.
 
 1. Start SITL: `scripts/sitl-up` (see `docs/sitl-up.md`).
 2. Connect MAVProxy: `mavproxy.py --master udpin:127.0.0.1:14550`.

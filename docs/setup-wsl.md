@@ -1,0 +1,131 @@
+# Set up on Windows with WSL2 (Ubuntu 22.04)
+
+Procedures in this repository follow ASD-STE100 Simplified Technical English.
+
+Use this page on Windows with WSL2 and Ubuntu 22.04. The main setup (`docs/m1-container-setup.md`) uses a pinned distrobox container on Linux. This page uses no container.
+
+**Scope.** A native WSL run is an **equipment check**. It does not give v1 provenance: run format v1 needs a container image pinned by digest (`docs/run-format-m1.md`), and the SITL binary here has a local hash, not the pinned hash. Do not count a native WSL run for M1 acceptance. Do not publish it as evidence. Acceptance runs use the pinned container (`docs/m1-container-setup.md`).
+
+This procedure was tested on 2026-11-29 from a new clone, with Git 2.34.1, Python 3.10.12, rustc 1.75.0 and Node 22.16.0.
+
+## 0. Install the tools (once)
+
+These steps need `sudo`. Get approval before you change the system.
+
+1. Install the Ubuntu packages: `sudo apt install git python3-pip rustc cargo`. On Ubuntu 22.04 the `rustc` package is 1.75, the minimum version of the validator.
+2. Install Node 22 or later from nodejs.org. The Ubuntu `nodejs` package is version 12. It cannot run the viewer tests.
+3. Keep the Windows interop of WSL on (the default). The power guard calls `powershell.exe` (section 4).
+
+## 1. Get the platform
+
+```sh
+git clone https://github.com/CollinCraig/precision-landing-lab.git ~/precision-landing-lab
+cd ~/precision-landing-lab
+cargo build --locked --manifest-path validator/Cargo.toml
+```
+
+All later commands start in `~/precision-landing-lab`.
+
+## 2. Build the SITL binary
+
+The ArduPilot build tools must be installed: `Tools/environment_install/install-prereqs-ubuntu.sh` in the ArduPilot tree, after approval (it uses `sudo`).
+
+```sh
+git clone --depth 1 --branch Copter-4.7.2 --recurse-submodules --shallow-submodules \
+    https://github.com/ArduPilot/ardupilot.git ~/src/ardupilot
+cd ~/src/ardupilot
+git rev-parse HEAD        # must show fb773567896014da007bca58358704d4a0d8516f
+./waf configure --board sitl
+./waf copter
+cd ~/precision-landing-lab
+mkdir -p local
+sha256sum ~/src/ardupilot/build/sitl/bin/arducopter | cut -d' ' -f1 > local/sitl-bin.sha256
+cat local/sitl-bin.sha256
+```
+
+The build took 130 s with 8 jobs. The `local/` folder is not in Git.
+
+The pin in `scripts/sitl-up` is the hash from the first build computer. A different compiler or build folder gives a different hash: two WSL builds on the same computer, in two folders, gave two hashes. Hash each build again. `SITL_BIN_SHA256` is a test override (`docs/sitl-up.md`). This page uses it only for equipment checks, and records the local hash in the run manifest (section 6).
+
+## 3. Install MAVProxy and pymavlink
+
+`requirements-m1.lock` is for Python 3.12. Ubuntu 22.04 has Python 3.10, so the lock does not install here. WSL Ubuntu often has no `python3-venv`. Install the two pinned packages into a private folder. This changes no system file and no user site.
+
+```sh
+python3 -m pip install --target ~/m1-pkgs mavproxy==1.8.75 pymavlink==2.4.50
+PYTHONPATH=~/m1-pkgs python3 -c "import pymavlink; print(pymavlink.__file__)"   # must show ~/m1-pkgs
+```
+
+MAVProxy 1.8.75 and pymavlink 2.4.50 are the versions in the lock file. pip resolves their other dependencies separately, and it does not check hashes. Give `PYTHONPATH=~/m1-pkgs` to every command that uses MAVLink: MAVProxy, `scripts/learn listen` and the runner.
+
+## 4. Check the power guard
+
+The runner refuses to start without wall power (D-008). WSL shows no power supply in `/sys/class/power_supply`, and it hides a laptop battery. Under WSL the guard reads the Windows host power (`GetSystemPowerStatus`) instead:
+
+- A desktop with no battery, or a laptop on its adapter: the guard accepts the run.
+- A laptop on battery: the guard refuses the run. When you unplug during a run, the runner stops the pilot (`ac_lost`).
+- Unknown power, or no reading: the guard refuses the run. There is no bypass.
+
+Do this check before you start SITL. `scripts/sitl-up` itself has no power check.
+
+```sh
+python3 -m lab.power      # must show "AC online (Windows host: AC online, ...)" and exit 0
+```
+
+## 5. Run the platform checks
+
+```sh
+PLV="$PWD/validator/target/debug/plv" python3 -m unittest tests.test_runner tests.test_sitl_up \
+    tests.test_export_tlog tests.test_m1_infrastructure tests.test_pilot_api tests.test_learn_cli \
+    tests.test_step_checks tests.test_learner_text
+python3 -m unittest discover -s tests -p test_power.py
+node --test viewer/tests/*.test.js
+cargo test --locked --manifest-path validator/Cargo.toml
+```
+
+`cargo fmt` and `cargo clippy` need `rustup` components. The Ubuntu `rustc` package does not include them. CI runs them.
+
+## 6. Run a pilot in SITL (equipment check)
+
+Make the pilot folder once: `scripts/learn init` (it creates `~/Projects/landing-pilot`).
+
+**Terminal A** (keep it open; stop SITL with Ctrl-C at the end):
+
+```sh
+cd ~/precision-landing-lab
+python3 -m lab.power && SITL_BIN_SHA256="$(cat local/sitl-bin.sha256)" scripts/sitl-up
+```
+
+The warning line about `SITL_BIN_SHA256` is correct: the local hash differs from the pin. The commit check and the source checks stay on.
+
+**Terminal B**, optional manual flight with MAVProxy:
+
+```sh
+PYTHONPATH=~/m1-pkgs python3 ~/m1-pkgs/bin/mavproxy.py --master=udpin:127.0.0.1:14550
+```
+
+MAVProxy and the runner both listen on UDP 14550. Stop MAVProxy (`exit`) before you start the runner.
+
+**Terminal B**, the runner:
+
+```sh
+cd ~/precision-landing-lab
+RUN_ID="wsl-check-$(date +%Y%m%d-%H%M%S)"
+ZEROS=0000000000000000000000000000000000000000000000000000000000000000
+PYTHONPATH=~/m1-pkgs python3 -m lab.run --pilot "$HOME/Projects/landing-pilot" --profile sitl \
+    --runs "$HOME/lab-runs" --run-id "$RUN_ID" --seed 1 --scenario m1-sitl --mode offline \
+    --input-source runner --input-source autopilot \
+    --ardupilot-version "Copter-4.7.2 fb77356 local-build sha256:$(cat local/sitl-bin.sha256)" \
+    --container "no-container-wsl-equipment-check@sha256:$ZEROS" --timeout 240
+validator/target/debug/plv check "$HOME/lab-runs/$RUN_ID"
+```
+
+- The run ID must be new. The runner never changes an existing run folder.
+- The runner refuses `--container` without a digest. A native run has no image, so no real digest exists. The value above is not an image: its name says "no container, equipment check". The name stays in `manifest.json`, so a copied run folder keeps this label.
+- The ArduPilot version records the local binary hash.
+- With the starter pilot, the run ends with `NotImplementedError: STEP 1` and `plv` reports a valid failure. This is correct until you write step 1.
+
+## Network
+
+- SITL binds UDP 5501 (RC input) on all interfaces of the WSL virtual machine. With the default WSL network mode (NAT), the LAN cannot reach it.
+- If `.wslconfig` sets `networkingMode=mirrored`, the port is on the Windows interfaces. Then check the Windows firewall before a flight.

@@ -10,6 +10,7 @@ Run it inside the `landing-lab` container.
 - The script checks both pins. It stops if a pin differs.
 - The script also checks that the source tree has no tracked changes. It compares `copter.parm` with the pinned revision.
 - The variables `SITL_SRC_COMMIT` and `SITL_BIN_SHA256` override the pins for tests only. The script prints a warning when you use them.
+- A build on another computer can have another binary hash (for example WSL, `docs/setup-wsl.md`). A run with `SITL_BIN_SHA256` is then an equipment check only. It is not acceptance evidence.
 
 ## Steps
 
