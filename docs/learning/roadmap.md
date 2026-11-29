@@ -5,9 +5,9 @@ This roadmap is what to study for each milestone, and in what order.
 ## How to use this roadmap
 
 - Take one study step per session; each one is 30–60 minutes. When you stop, jot two lines: what you did, and what's next.
-- For M1, follow `docs/learning/m1-sessions.md` instead. It has you do things first and read afterwards. For later milestones the plan is to study before you start your piece, but that rule is still under review.
+- For M1, follow `docs/learning/m1-sessions.md` instead. The M1 session guide starts with a manual simulator flight, and the milestone reading below is optional for M1. For later milestones the plan is to study before you start your piece, but that rule is still under review.
 - The check-yourself questions are there to find gaps. Answer them from what you learned, not by searching the code.
-- If a resource is too hard, skip it and come back after the next step. That's normal.
+- If a resource is too hard, skip it and come back after the next step.
 
 Everything listed is free. Times are estimates for the parts this roadmap points you to, not for whole books or courses.
 Links marked **UNVERIFIED** didn't open when this roadmap was written (2026-11-11); all the others did.

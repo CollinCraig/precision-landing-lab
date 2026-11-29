@@ -7,7 +7,7 @@ This file is optional. It gives no code.
 - `ap.receive()` returns GPS_RAW_INT and EKF_STATUS_REPORT messages. Print them with `message.pretty()`.
 - Read one field with `message.fields`. `API.md` lists the fields of each message type.
 - Watch the `[text]` lines. STATUSTEXT tells you when the EKF starts to use the GPS.
-- A SYS_STATUS pre-arm bit alone was not enough in the real flight. The autopilot still refused to arm.
+- A SYS_STATUS pre-arm bit alone was not enough in the SITL flight. The autopilot still refused to arm.
 - If a message type does not arrive, ask the autopilot for it. See `ap.request_interval()`.
 - Give WAIT_READY its own time limit: `budgets.ready_s`. The real SITL needed about 40 seconds.
 

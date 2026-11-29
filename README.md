@@ -1,8 +1,8 @@
 # Precision Landing Lab
 
-A simulated copter has to find a rooftop vertiport pad and land on it. When a landing isn't safe, it has to abort and go around instead. The lab is built around Advanced Air Mobility (AAM), and it holds itself to one rule: publish what was measured, show the aborts as well as the landings, and say plainly where things fall short.
+A simulated copter has to find a rooftop vertiport pad and land on it. When a landing isn't safe, it has to abort and go around instead. The lab is built around Advanced Air Mobility (AAM). So far, a scripted SITL flight has taken off to 5 m, held and landed. Rooftop-pad landings and go-arounds are still planned.
 
-Safety rules and numbered setup and run procedures follow ASD-STE100 Simplified Technical English, because those are the steps someone follows with the simulator or hardware running. Everything else, this page included, is plain English.
+Safety rules and numbered setup and run procedures follow ASD-STE100 Simplified Technical English, because those are the steps someone follows with the simulator or hardware running.
 
 ## Where it stands
 
@@ -20,11 +20,11 @@ There are no landing-accuracy numbers yet. There won't be until they come from p
 
 ## Who wrote what
 
-This repository is the **platform**. A team of AI agents (Claude and Codex models) builds it, and Collin Craig directs and reviews the work. Agent commits carry an agent identity such as `Landing Lab Agent (claude-sonnet-5-5)`, and `docs/evals/agent-team-log.md` lists each task with its review rounds.
+This repository is the **platform**. A team of AI agents (Claude and Codex models) builds it, and Collin Craig directs and reviews the work. Agent commits carry an agent identity such as `Landing Lab Agent (claude-sonnet-5-5)`. The agent-team log (`docs/evals/agent-team-log.md`) records selected platform tasks, who reviewed them and what the reviews found.
 
 One caveat about older history: until 2026-11-11 (decision D-036), agent commits went out under Collin's name, so some of his commits from before that date contain agent-written changes. Since then, agents commit only under an agent identity.
 
-Collin's **own** autonomy code lives in a separate repository, `landing-pilot`: the mission state machine, the frame chain, the estimator and the abort logic. He writes it himself, without AI-written solutions, and it goes public with its first flight.
+Collin hasn't written his own autonomy code yet. He plans to write the mission state machine, the frame chain, the estimator and the abort logic himself, without AI-written solutions, in a separate repository, `landing-pilot`. After his code's first flight, he'll decide whether to make it public.
 
 ## Architecture
 

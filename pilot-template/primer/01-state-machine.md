@@ -13,14 +13,14 @@ When your code sends a request such as "arm", the autopilot replies with a COMMA
 So there are three separate things to keep apart:
 
 - **Request:** your command.
-- **Answer:** the COMMAND_ACK. Read its `result`: 0 is ACCEPTED, other values are refusals or delays.
+- **Answer:** the COMMAND_ACK. Read its `result`. Zero means ACCEPTED. For other values, look up the name in `mavlite.RESULT_NAMES`.
 - **Proof:** a later message that shows the new state.
 
 Move to the next state only once you have the proof.
 
 ## Idea 2: alive is not ready
 
-A HEARTBEAT tells you the autopilot is alive, nothing more. In the first real flight, the heartbeat said STANDBY for about 40 seconds, and during that time the autopilot refused to arm. It was waiting for a GPS fix and for the EKF (the estimator that works out position) to start using it. Without a position estimate, GUIDED flight isn't safe, so the autopilot won't arm.
+A HEARTBEAT reports the flight mode, the armed flag and the system status. It doesn't tell you the autopilot is ready. On the platform's first SITL flight, the heartbeat showed STANDBY for about 40 seconds, and during that time the autopilot refused to arm. It was waiting for a GPS fix and for the EKF (the estimator that works out position) to start using it. Without a position estimate, GUIDED flight isn't safe, so the autopilot won't arm.
 
 That refusal showed up in two places:
 
@@ -35,7 +35,7 @@ Telemetry can stop. The autopilot can refuse a command. A state you're waiting f
 
 ## Idea 4: units and thresholds
 
-`GLOBAL_POSITION_INT.relative_alt` is the height above the home point, in millimetres. Don't test for exactly 5.0 m: the aircraft never sits on one exact number. Use a band instead. The tests accept 4.75 m and above.
+`GLOBAL_POSITION_INT.relative_alt` is the height above the home point, in millimetres. Don't test for exactly 5.0 m, because the measured height rarely matches one exact value. The climb target is 5 m. The step test counts the target as reached at 4.75 m or higher.
 
 ## The nine states
 
@@ -44,7 +44,7 @@ The platform gives you this list. How each state works is up to you.
 
 ## What you see when you run
 
-The tool prints every ACK and every STATUSTEXT to `mission.stderr`, and the reason shows up before the ACK. For example:
+The tool logs each ACK and STATUSTEXT it receives to `mission.stderr`. In this example, the refusal reason arrives before the ACK:
 
     [  3.20s] [send] COMMAND_LONG 400 (1,)
     [  3.25s] [text] STATUSTEXT severity=3 text='Arm: Need Position Estimate'
@@ -54,4 +54,4 @@ The text depends on the cause. For the fault `arm_denied`, the fake autopilot sa
 
 ## Time
 
-In M1 you time the hold with the wall clock. SITL runs at speed 1 in M1, so wall time and simulated time match.
+Time the M1 hold with the monotonic wall clock (`time.monotonic`). The launcher sets SITL to normal speed (`--speedup 1`).

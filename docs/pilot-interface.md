@@ -3,7 +3,7 @@
 Safety rules and numbered setup, run and check procedures follow ASD-STE100 Simplified Technical English (D-047). The rest is plain English.
 
 This page describes how the platform runs the owner's code (D-038).
-The owner's code is in a separate repository, `landing-pilot`. The platform never contains it.
+The owner's code goes in a separate repository, `landing-pilot`. The platform never contains it.
 
 ## Two repositories
 
@@ -86,7 +86,7 @@ python -m lab.run --pilot <folder> --profile sitl --runs <dir> --run-id <id> --s
 
 - `tests/test_pilot_steps.py` has four classes: `Step1Tests` to `Step4Tests`. Each class is one step.
 - The tests run only when `M1_PILOT` is set, or through `scripts/learn step N`. Platform CI skips them.
-- The fake follows the real flight. The heartbeat says STANDBY from the start. Arming is refused until GPS has a fix and the EKF uses GPS.
+- The fake follows the recorded SITL flight. The heartbeat says STANDBY from the start. Arming is refused until GPS has a fix and the EKF uses GPS.
   The fake sends COMMAND_ACK and STATUSTEXT. A refusal sends the STATUSTEXT reason first, then the ACK.
 - Faults: no heartbeat, never ready, mode stuck, arm ACK accepted but no state change, arm refused, climb stuck,
   telemetry lost (no takeoff ACK), telemetry lost in HOLD, disarm stuck. The learner runs one fault with `scripts/learn fake --fault NAME`.

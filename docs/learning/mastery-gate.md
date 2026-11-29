@@ -1,8 +1,8 @@
 # Mastery gate (M1)
 
-Safety rules and numbered setup, run and check procedures follow ASD-STE100 Simplified Technical English (D-047). The rest is plain English.
+Safety rules and numbered setup, run and check procedures follow ASD-STE100 Simplified Technical English (D-047).
 
-Passing tests doesn't prove you understand the code, and with a tutor agent around, tests alone can't show it (review A-06). So M1 ends with a short gate in five parts, 45 minutes at most. Do it after your code's first SITL flight (session 6).
+Start the five-part mastery gate after your code's first SITL flight in session 6. Budget up to 45 minutes of work. You'll return a week later for the recall questions (part 4).
 
 ## What "explain each state transition" means
 
