@@ -97,14 +97,14 @@ python -m lab.run --pilot <folder> --profile sitl --runs <dir> --run-id <id> --s
 
 | Command | Action |
 |---|---|
-| `scripts/learn init` | Create the pilot repository. Default `~/Projects/landing-pilot`. `--pilot <path>` or `LANDING_PILOT` changes the path. |
+| `scripts/learn init` | Create the pilot repository. Default `~/Projects/landing-pilot`. `--pilot <path>` or `LANDING_PILOT` changes the path. The path must be outside every Git repository. |
 | `scripts/learn status` | Run all steps. Show the next action. |
 | `scripts/learn step N` | Run the tests of step N. Show the first failure and the next action. |
 | `scripts/learn fake --fault NAME` | Run the mission once against the fake autopilot. Print the log and the result. |
 | `scripts/learn doctor` | Check the platform path, the platform pin and the interface number. |
 | `scripts/learn listen` | Print decoded messages from a running SITL (`--endpoint`) or from a tlog file (`--replay`). With no packets it says that SITL is probably not running. |
 
-`scripts/learn init` refuses a folder that is not empty. It adds no remote. It makes exactly one commit.
+`scripts/learn init` refuses a folder that is not empty. It also refuses a destination inside any Git repository (the platform or another one), and a folder that it cannot inspect for Git metadata. It changes nothing then. It adds no remote. It makes exactly one commit.
 The agent identity comes from D-036. `LEARN_AGENT_MODEL` sets the model name in the identity.
 The pilot repository also has a wrapper, `./learn`. It calls the platform tool with the right folder.
 
@@ -124,5 +124,5 @@ Change this when the platform has a public URL. Then a submodule is possible.
 
 ## Time base
 
-M1 measures the 5 s hold with the wall clock (`time.monotonic`). SITL runs at speed 1 in M1 (`scripts/sitl-up` uses `--speedup 1`).
+M1 measures the 5 s hold with the wall clock (`time.monotonic`). SITL runs at speed 1 in M1 (`scripts/sitl-up --print` shows `--speedup 1`).
 If a later milestone changes the speed, the pilot must read `time_boot_ms` from GLOBAL_POSITION_INT. Decide this before that change (review A-14).

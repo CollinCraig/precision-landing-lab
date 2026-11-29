@@ -36,7 +36,7 @@ Details: `docs/architecture.md`, `docs/pilot-interface.md`.
 
 Requirements: Linux, distrobox with an Ubuntu container, an ArduPilot Copter 4.7.2 SITL build. Setup: `docs/m1-container-setup.md`. Windows with WSL2 (equipment checks only): `docs/setup-wsl.md`.
 
-1. Start SITL: `scripts/sitl-up` (see `docs/sitl-up.md`).
+1. Start SITL under the power supervisor: `python3 -m lab.supervise -- scripts/sitl-up` (see `docs/sitl-up.md`). It starts SITL only on wall power and stops it when AC power is lost.
 2. Connect MAVProxy: `mavproxy.py --master udpin:127.0.0.1:14550`.
 3. Export a flight log and replay it in the viewer: see `docs/export-flight.md`.
 4. Create a pilot repository for the learner exercises: `scripts/learn init` (see `docs/pilot-interface.md`).

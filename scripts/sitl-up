@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # sitl-up: start the pinned ArduPilot Copter SITL binary directly (no MAVProxy).
-# Run it inside the landing-lab container. See docs/sitl-up.md.
+# Run it inside the landing-lab container, only under the power supervisor:
+#   python3 -m lab.supervise -- scripts/sitl-up
+# See docs/sitl-up.md.
 set -euo pipefail
 
 # Pins (D-038 M1-P2). Override only for tests. An override that differs from the pin prints a warning.
@@ -24,7 +26,8 @@ PRINT=0
 
 usage() {
   cat <<USAGE
-Usage: scripts/sitl-up [options]
+Usage: python3 -m lab.supervise -- scripts/sitl-up [options]
+Start SITL only under the power supervisor (D-008): this script has no power check.
   --print            Print the command and exit. Do not start SITL.
   --udp-out HOST:PORT  Also send MAVLink over UDP from SERIAL1. HOST must be 127.0.0.1.
                      The port must differ from 14550 (SERIAL0).

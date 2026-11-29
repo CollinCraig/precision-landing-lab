@@ -45,7 +45,7 @@ cat local/sitl-bin.sha256
 
 The build took 130 s with 8 jobs. The `local/` folder is not in Git.
 
-The pin in `scripts/sitl-up` is the hash from the first build computer. A different compiler or build folder gives a different hash: two WSL builds on the same computer, in two folders, gave two hashes. Hash each build again. `SITL_BIN_SHA256` is a test override (`docs/sitl-up.md`). This page uses it only for equipment checks, and records the local hash in the run manifest (section 6).
+The pin in the SITL launcher script is the hash from the first build computer. A different compiler or build folder gives a different hash: two WSL builds on the same computer, in two folders, gave two hashes. Hash each build again. `SITL_BIN_SHA256` is a test override (`docs/sitl-up.md`). This page uses it only for equipment checks, and records the local hash in the run manifest (section 6).
 
 ## 3. Install MAVProxy and pymavlink
 
@@ -65,10 +65,10 @@ The runner refuses to start without wall power (D-008). WSL shows no power suppl
 - A desktop with no battery, or a laptop on its adapter: the guard accepts the run.
 - A laptop on battery: the guard refuses the run.
 - Unknown power, or no reading: the guard refuses the run. There is no bypass.
-- The guard accepts a start only after 3 consecutive AC-online readings, 0.5 s apart. Each reading must arrive within 2 s of its request.
+- The guard accepts a start only after 3 consecutive AC-online readings over 1 s or more (first to last reading). It asks for the next reading 0.5 s after it accepted the previous one. The guard counts a reading only when it accepts it within 2 s of its request.
 - After one offline, unknown, late or missing reading, the guard refuses until you start again. A later online reading does not cancel it.
 - When you unplug during a run, the runner stops the pilot. The result code is `ac_lost`. Before the first telemetry record, the code is `runner_error`, and the detail contains `ac_lost`.
-- `scripts/sitl-up` has no power check. Always start it under `lab.supervise` (section 6). The supervisor stops SITL when the power check fails.
+- The SITL launcher has no power check of its own. Always start it as `python3 -m lab.supervise -- scripts/sitl-up` (section 6). The supervisor stops SITL when the power check fails.
 
 Do this check first:
 
@@ -102,7 +102,8 @@ SITL_BIN_SHA256="$(cat local/sitl-bin.sha256)" python3 -m lab.supervise -- scrip
 
 - The supervisor starts SITL only after the power check passes. It checks power every 0.1 s.
 - On AC loss, unknown power or a lost reading, it stops the SITL process group and exits with status 4. This also applies during a manual MAVProxy flight.
-- Ctrl-C or closing the terminal stops the SITL process group.
+- Ctrl-C or closing the terminal stops the SITL process group. A second Ctrl-C does not interrupt the stop.
+- If the supervisor itself is killed (`kill -9`), SITL can keep running. The supervisor printed `started process group <ID>` at the start. Check that group first: `pgrep -a -g <ID>`. Stop it with `kill -- -<ID>` only when the list shows the `arducopter` process of this run. When the list is empty, SITL has stopped: do not send a signal (the number can belong to a new process later).
 - The warning line about `SITL_BIN_SHA256` is correct: the local hash differs from the pin. The commit check and the source checks stay on.
 
 **Terminal B**, optional manual flight with MAVProxy:

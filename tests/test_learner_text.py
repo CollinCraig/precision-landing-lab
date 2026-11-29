@@ -27,6 +27,53 @@ def procedural_sentences(path):
             yield number, sentence
 
 
+# Review round 3, finding 1: a guide started SITL without the power supervisor (D-008, A4).
+SITL_LAUNCHER = re.compile(r"(?:\./)?(?:scripts/)?sitl-up(?=\s|$)")
+ENV_PREFIX = re.compile(r"""^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"']+)\s+)+""")
+INSPECT_ONLY = {"--print", "-h", "--help"}
+
+
+def command_texts(text, markdown=True):
+    """Yield (line, text) for each command in a page: inline code spans and code-block lines.
+    For other text (markdown=False), every line without a leading "Usage:" or "Example:" label."""
+    in_code = False
+    for number, line in enumerate(text.splitlines(), 1):
+        if markdown and line.strip().startswith("```"):
+            in_code = not in_code
+            continue
+        if not markdown:
+            yield number, re.sub(r"^\s*(?:[Uu]sage|[Ee]xample|[Rr]un|[Ss]tart)(?: it| SITL)?:\s*", "", line)
+        elif in_code:
+            yield number, line
+        else:
+            for span in re.findall(r"`([^`]+)`", line):
+                yield number, span
+
+
+def unsupervised_sitl_starts(text, markdown=True):
+    """Return (line, command) for each command that starts the SITL launcher directly.
+    A start must go through `python3 -m lab.supervise -- scripts/sitl-up`. Only --print and --help
+    may call the launcher directly: they do not start SITL. A bare `scripts/sitl-up` span counts as a start."""
+    found = []
+    nested = re.compile(r"\"([^\"]*)\"|'([^']*)'|\$\(([^()]*)\)")  # quoted text and $(...)
+    for number, command in command_texts(text, markdown):
+        # Check the command with each quoted part and $(...) replaced by one word, and each such part
+        # as a command of its own (for example bash -c "...").
+        parts = [nested.sub("Q", command)] + [next(g for g in m.groups() if g is not None)
+                                               for m in nested.finditer(command)]
+        starts = False
+        for part in parts:
+            for segment in re.split(r"&&|\|\||[;|()]|\bthen\b|\bdo\b", part):
+                segment = ENV_PREFIX.sub("", segment.strip())
+                segment = re.sub(r"^(?:exec|bash|sh|env|sudo|command|nohup|setsid)\s+(?:-c\s+)?", "", segment)
+                words = segment.split()
+                if words and SITL_LAUNCHER.fullmatch(words[0]) and not INSPECT_ONLY & set(words[1:]):
+                    starts = True
+        if starts:
+            found.append((number, command.strip()))
+    return found
+
+
 PASSIVE = re.compile(r"\b(is|are|was|were|be|been|being) (\w+(ed|en)|refused|written|given|shown|sent|made|done|read|set)\b")
 
 
@@ -108,6 +155,39 @@ class LearnerTextTests(unittest.TestCase):
     def test_no_page_names_a_missing_explainer(self):
         for path in list(TEMPLATE.rglob("*.md")) + [ROOT / "docs/learning/m1-sessions.md"]:
             self.assertNotIn("Explainer 01", path.read_text(), path)
+
+    def test_every_sitl_start_instruction_uses_the_power_supervisor(self):
+        """Every page and the launcher usage text start SITL only through lab.supervise (D-008, A4)."""
+        skip = {".git", "node_modules", "target", "local", "runs", "__pycache__"}
+        pages = [p for p in ROOT.rglob("*.md") if not skip & set(p.relative_to(ROOT).parts)]
+        self.assertIn(ROOT / "README.md", pages)
+        self.assertIn(TEMPLATE / "SESSION-1.md", pages)
+        problems = [f"{page.relative_to(ROOT)}:{line}: {command}" for page in pages
+                    for line, command in unsupervised_sitl_starts(page.read_text())]
+        script = (ROOT / "scripts/sitl-up").read_text()
+        usage = script.split("<<USAGE", 1)[1].split("\nUSAGE", 1)[0]
+        comments = "\n".join(line.lstrip("# ") for line in script.splitlines() if line.startswith("#"))
+        for name, text in (("scripts/sitl-up usage", usage), ("scripts/sitl-up comments", comments)):
+            problems += [f"{name}:{line}: {command}" for line, command in unsupervised_sitl_starts(text, False)]
+        self.assertEqual(problems, [])
+        for path in ("README.md", "pilot-template/SESSION-1.md", "docs/sitl-up.md", "docs/setup-wsl.md"):
+            self.assertIn("python3 -m lab.supervise -- scripts/sitl-up", read(path), path)
+
+    def test_the_sitl_start_check_finds_direct_starts(self):
+        direct = ("Start SITL: `scripts/sitl-up`.", "`./scripts/sitl-up --no-wipe`",
+                  "`SITL_BIN_SHA256=\"$(cat x)\" scripts/sitl-up`", "`cd lab && scripts/sitl-up`",
+                  "`exec scripts/sitl-up --udp-out 127.0.0.1:14551`", "```sh\nA=1 B='x y' scripts/sitl-up\n```",
+                  "`if true; then scripts/sitl-up; fi`", "`bash -c \"scripts/sitl-up --no-wipe\"`",
+                  "`(cd lab; scripts/sitl-up)`")
+        allowed = ("`python3 -m lab.supervise -- scripts/sitl-up`", "`scripts/sitl-up --print`",
+                   "`scripts/sitl-up --help`", "Start SITL with scripts/sitl-up under the supervisor.",
+                   "`X=\"$(cat y)\" python3 -m lab.supervise -- scripts/sitl-up --no-wipe`",
+                   "`$XDG_RUNTIME_DIR/sitl-up.lock`", "`tests/test_sitl_up.py`")
+        for text in direct:
+            self.assertTrue(unsupervised_sitl_starts(text), text)
+        for text in allowed:
+            self.assertEqual(unsupervised_sitl_starts(text), [], text)
+        self.assertTrue(unsupervised_sitl_starts("Usage: scripts/sitl-up [options]", markdown=False))
 
     def test_the_sentence_check_finds_long_and_passive_sentences(self):
         self.assertTrue(PASSIVE.search("A command can be refused."))

@@ -28,7 +28,7 @@ saved and checked automatically.
 
 | Piece | Notes |
 |---|---|
-| `scripts/sitl-up` | Starts SITL in the container; prints the MAVLink endpoint. |
+| `lab.supervise -- scripts/sitl-up` | Starts SITL in the container under the power supervisor; prints the MAVLink endpoint. |
 | `lab/link.py` | Connection helpers (connect, wait heartbeat, recv with timeout). |
 | `lab/run.py` | Runs a mission, writes `runs/<run_id>/` (manifest, result, tlog). |
 | Wall-power guard (A4 artifact) | Inside the runner: refuse heavy runs unless AC is online; watch AC; on unplug stop the whole process group, log the reason, no auto-resume. **Repo code only** — no system unit or logind change. |

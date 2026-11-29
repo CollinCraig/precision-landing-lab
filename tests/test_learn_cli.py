@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # tests import m1_support by name
 from lab import learn_cli
 from test_pilot_api import REAL
+from test_learner_text import unsupervised_sitl_starts
 
 
 def learn(*args, env=None):
@@ -141,6 +142,16 @@ class LearnCliTests(unittest.TestCase):
             self.assertNotIn("/home/", text, name)
             self.assertNotRegex(text, r"[\w.+-]+@[\w-]+\.[a-z]{2,}", name)
         self.assertRegex((dest / "PLATFORM_PIN").read_text(), r"platform_commit = [0-9a-f]{40}|unknown")
+
+    def test_generated_guides_start_sitl_only_under_the_power_supervisor(self):
+        """Review round 3, finding 1: init copied a direct SITL start into every new pilot repository."""
+        dest = self.new_pilot()
+        pages = sorted(dest.rglob("*.md"))
+        self.assertIn(dest / "SESSION-1.md", pages)
+        problems = [f"{page.relative_to(dest)}:{line}: {command}" for page in pages
+                    for line, command in unsupervised_sitl_starts(page.read_text())]
+        self.assertEqual(problems, [])
+        self.assertIn("python3 -m lab.supervise -- scripts/sitl-up", (dest / "SESSION-1.md").read_text())
 
     def test_starter_code_has_no_solution(self):
         text = (self.new_pilot() / "mission.py").read_text()

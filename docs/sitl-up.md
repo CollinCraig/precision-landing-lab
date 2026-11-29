@@ -1,6 +1,6 @@
-# Start SITL with scripts/sitl-up
+# Start SITL under the power supervisor
 
-Use `scripts/sitl-up` to start the pinned ArduPilot Copter SITL binary. The script does not use MAVProxy.
+`python3 -m lab.supervise -- scripts/sitl-up` starts the pinned ArduPilot Copter SITL binary. The launcher script has no power check of its own: always start it this way. The script does not use MAVProxy.
 Run it inside the `landing-lab` container.
 
 ## Pins
@@ -21,6 +21,7 @@ Run it inside the `landing-lab` container.
 5. Start SITL under the power supervisor: `python3 -m lab.supervise -- scripts/sitl-up`. Keep this terminal open. The supervisor starts SITL only on wall power. It stops SITL when AC power is lost (D-008, A4).
 6. In a second terminal, connect MAVProxy: `mavproxy.py --master=udpin:127.0.0.1:14550`.
 7. Stop SITL with Ctrl-C. The supervisor stops the SITL process group.
+   If the supervisor was killed (`kill -9`), follow the recovery in `docs/setup-wsl.md`, section 6.
 
 ## Defaults
 
