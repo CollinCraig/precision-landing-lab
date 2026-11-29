@@ -1,9 +1,9 @@
 # M1 sessions: six short sessions
 
-Procedures in this repository follow ASD-STE100 Simplified Technical English.
+Safety rules and numbered setup, run and check procedures follow ASD-STE100 Simplified Technical English (D-047).
 
-This plan replaces the study-first order for M1 (review A-09). You do before you read.
-Each session takes 30 to 60 minutes. Reading takes 20 minutes at most. Stop at the end of the session.
+In session 1, read the ten-minute primer and fly the copter by hand in SITL. Start writing your pilot in session 2.
+Each session is 30 to 60 minutes, with at most 20 minutes of reading. Stop when the session ends, even if you feel like going on.
 After each session, write one row in `progress.md`. The row has the date, the session, what you finished, your next action and your hint file number. The tutor proposes the help level in chat. You write it. All hint files are help level 2.
 
 | # | Session | Read (max 20 min) | Do | Result you can see |

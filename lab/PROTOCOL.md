@@ -3,8 +3,11 @@
 `python -m lab.run --help` lists required provenance and child command flags.
 `--pilot <folder>` runs the owner's `mission.py` from an external folder (D-038); see
 `docs/pilot-interface.md`. Use `--pilot` or a command after `--`, not both.
-The runner never starts SITL. `--ardupilot-version` and `--container` must
-describe the actual connected build/image, not an intended version. The CLI
+The runner never starts SITL (see `lab.supervise` below). `--ardupilot-version`
+and `--container` must describe the actual connected build/image, not an intended
+version. Without a container (native WSL), use `--equipment-check` instead of
+`--container`: the manifest then records `container: null` and host
+`equipment-check`, and `plv` refuses the run as M1 evidence. The CLI
 inspects Git commit/dirty state and hostname. Declare every mission input with
 `--input-source`, including `runner` and `autopilot`. Version 1 of the accepted
 run format is unchanged. Synthetic tests use explicitly synthetic provenance.
@@ -73,12 +76,56 @@ out. The lazy pymavlink default supports only explicit 127.0.0.1 UDP endpoints;
 TCP retry behavior is deliberately excluded. No dependency is installed.
 
 The default live path and CLI use `WallPowerGuard` from `lab.power`.
-The guard reads `/sys/class/power_supply` at each checkpoint. Only supplies
-with type `Mains` qualify. At least one supply must report `online=1`.
-Missing, unreadable, malformed or oversized attributes cause unknown status.
-Battery status does not prove wall power. Other supply types do not qualify.
-The source reads at most 128 entries and 64 bytes per attribute.
-Reads use local sysfs files. No external commands or system changes occur.
+On native Linux the guard reads `/sys/class/power_supply` at each checkpoint.
+Only supplies with type `Mains` qualify. At least one supply must report
+`online=1`. Missing, unreadable, malformed or oversized attributes cause
+unknown status. Battery status does not prove wall power. Other supply types
+do not qualify. The source reads at most 128 entries and 64 bytes per
+attribute. Reads use local sysfs files. No external commands or system changes occur.
+
+Under WSL (the kernel release names Microsoft) the Linux side shows no power
+supply, and a laptop battery stays hidden. The guard reads the Windows host
+instead: one read-only helper, started only from the absolute path
+`/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe` (never from the
+search path), calls `GetSystemPowerStatus`. The reader thread sends a numbered
+request every 0.5 s (`q <n>`) and waits for the matching answer
+(`power <n> <ACLineStatus> <BatteryFlag>`). `ACLineStatus` 1 is online (a desktop
+with no battery, or a laptop on its adapter); 0 is offline (on battery); any
+other value is unknown.
+
+- Freshness uses the guard's own monotonic clock, not a time from the helper.
+  The guard reads its clock again when it counts an answer: the answer counts only
+  when it is accepted within 2 s of its request, and within 2 s of the request of
+  the previous accepted answer. A delayed reader thread cannot make a late answer
+  fresh. The next request goes out 0.5 s after the previous answer was accepted. A late answer,
+  a missing answer, the newest answer older than 2 s, a wrong request number,
+  an incomplete or oversized line (more than 64 bytes), a status byte above 255,
+  garbage, or a helper that cannot start or has stopped is unknown.
+- The first offline or unknown result is kept until `close()`. A later online
+  answer never erases it.
+- Admission (`before_connect`, `before_launch`) needs 3 consecutive AC-online
+  answers that span 1 s or more on the guard clock (first to last accepted answer),
+  and the newest answer requested after the admission check began. The wait for this is limited
+  to the remaining run budget and to 10 s.
+- The runner stops the helper after the run (`guard.close()`); the helper also
+  ends when its input pipe closes. `close()` raises when it cannot confirm that
+  the helper exited and the reader thread stopped. The runner then keeps the
+  original failure and adds the cleanup failure to its detail.
+
+There is no bypass variable. `python3 -m lab.power` prints the state and exits 0
+only after the same admission check passes.
+
+SITL is a separate process that the runner does not start. Start it under the
+power supervisor: `python3 -m lab.supervise -- scripts/sitl-up`. The supervisor
+uses the same guard and starts the command in a new process group that it owns.
+After AC loss, unknown power or a lost reading, it stops that whole group (TERM,
+grace, KILL) and reaps the leader. It never signals other processes. Ctrl-C,
+SIGTERM and SIGHUP stop the group in the same way. The signal handler only
+records the first request: it ends a power admission wait, and further signals
+cannot interrupt the stop (TERM, grace, KILL, reap). Exit status: 3 when power
+refuses the start, 4 when AC loss stopped the command, 5 when cleanup cannot be
+confirmed, 128 + the signal number after a stop signal (also during the power
+check), else the status of the command.
 
 Offline or unknown status prevents connection and child launch. During a run,
 either status stops the child process group. The runner writes the failure
@@ -101,11 +148,11 @@ thread; other-thread embedders provide cancellation through the guard callback.
 
 ## Review clarifications
 
-`read_ac(root=...)` returns `ACState.ONLINE`, `OFFLINE` or `UNKNOWN`.
+`read_ac(root=...)` and `WindowsHostPower()` return `ACState.ONLINE`, `OFFLINE` or `UNKNOWN`.
 `WallPowerGuard(source=...)` accepts a prompt, zero-argument source for tests.
 Source exceptions and invalid return values cause unknown status.
 The guard never signals, polls or reaps the child. The runner owns cleanup.
-Create a new guard for each run. Injected fake transports skip the default
+Create a new guard for each run; the runner calls its `close()` if it has one. Injected fake transports skip the default
 guard, so tests do not depend on host power. Supply a guard to test AC loss.
 The CLI always supplies a guard. It has no AC bypass flag.
 

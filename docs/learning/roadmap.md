@@ -1,19 +1,17 @@
 # Learning roadmap — M1 to M5 and after
 
-This roadmap tells you what to study for each milestone, and in which order.
-It is written in ASD-STE100 Simplified Technical English.
+This roadmap is what to study for each milestone, and in what order.
 
 ## How to use this roadmap
 
-- Do one study step in each session. Each step takes 30–60 min.
-- Stop at the end of a step. Write a two-line note: "what I did" and "next step".
-- For M1, use `docs/learning/m1-sessions.md`. It puts doing before reading. For later milestones, do the study steps for a milestone before you start your piece (this rule is under review).
-- Use the check-yourself questions to find gaps. Do not search for the answers in the code.
-- If a resource is too difficult, skip it. Come back to it after the next step.
+- Take one study step per session; each one is 30–60 minutes. When you stop, jot two lines: what you did, and what's next.
+- For M1, follow `docs/learning/m1-sessions.md` instead. The M1 session guide starts with a manual simulator flight, and the milestone reading below is optional for M1. For later milestones the plan is to study before you start your piece, but that rule is still under review.
+- M1.5 (truth-mode landing, D-049) sits between M1 and M2. It has no study list of its own yet; see `docs/milestones.md` for its scope.
+- The check-yourself questions are there to find gaps. Answer them from what you learned, not by searching the code.
+- If a resource is too hard, skip it and come back after the next step.
 
-All resources are free. The time for each resource is an estimate for the parts that this roadmap tells you to read or watch.
-Links marked **UNVERIFIED** did not open when this roadmap was written (2026-11-11).
-All other links opened at that date.
+Everything listed is free. Times are estimates for the parts this roadmap points you to, not for whole books or courses.
+Links marked **UNVERIFIED** didn't open when this roadmap was written (2026-11-11); all the others did.
 
 This roadmap gives no code for your pieces. Your pieces are:
 `mission.py` (M1), AprilTag pose in the camera frame (M2),
@@ -263,7 +261,7 @@ The lab's own research note is in `docs/research/vertiport-design.md`. Read it w
 - **Explanation for a reader.** Write for a person who did not build the system.
 - **Document types.** A tutorial, a how-to, a reference and an explanation have different jobs.
 - **Honest claims.** Report the measured results and the limitations. Do not overclaim.
-- **Simplified Technical English.** Short sentences, one meaning for each word, active voice.
+- **Simplified Technical English (STE).** Short sentences, one meaning for each word, active voice. In this lab STE is only for procedures and safety rules (D-047); write the README section in your own natural voice.
 
 ### Your piece
 

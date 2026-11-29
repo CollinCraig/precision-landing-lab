@@ -1,7 +1,7 @@
 # Start here
 
-This repository is yours. You write `mission.py`. The platform gives the equipment.
-Procedures here follow ASD-STE100 Simplified Technical English.
+This repository is yours. You write `mission.py`. Use the platform's fake autopilot and tests as you work, then replay your SITL flight in the platform viewer.
+Safety rules and numbered steps here follow ASD-STE100 Simplified Technical English.
 
 ## Your next session
 

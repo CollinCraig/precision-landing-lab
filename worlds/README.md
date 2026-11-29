@@ -1,6 +1,6 @@
 # Gazebo world generator
 
-Procedures in this repository follow ASD-STE100 Simplified Technical English.
+Safety rules and numbered setup, run and check procedures follow ASD-STE100 Simplified Technical English (D-047). The rest is plain English.
 
 ## What this directory makes
 

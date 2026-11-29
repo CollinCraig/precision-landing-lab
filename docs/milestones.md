@@ -28,6 +28,24 @@ land, wait for disarm (state machine skeleton + tests).
 Accept when: 5 consecutive runs pass the validator; video of the altitude
 plot/console replay; Collin can explain each state transition.
 
+## M1.5 — Truth-mode landing (D-049 · no Gazebo)
+
+A landing on a pad in SITL, where the target data comes from simulator truth instead of a
+camera. It sits before M2 so that landing error and abort delay can be measured without
+waiting for Gazebo. Agents build their part while Collin writes M1; none of it touches his code.
+
+Agents (platform only, nothing in `landing-pilot`):
+- A pad and target source in SITL that uses simulator truth; observations are marked `source=truth`.
+- Pilot interface additions: target inputs, position-setpoint and `LANDING_TARGET` outputs,
+  and an aborted outcome.
+- A scorer for landing error and abort delay.
+- Result format v2, with the validator changes that go with it.
+
+**Collin's pieces:** M1 comes first. His landing code for this milestone (using the target
+data, and deciding when to abort and go around) goes in `landing-pilot` and is written by him.
+Accept when: set in the M1.5 brief, which Collin approves before the build starts. The M3
+camera-mode target (D-011) doesn't change.
+
 ## M2 — 3D vertiport world + camera (≈4 weeks)
 
 Agents: Gazebo rooftop vertiport world with an AprilTag pad, downward camera, frame recording,

@@ -19,6 +19,7 @@ CODES = frozenset(("timeout", "connection_failed", "readiness_failed",
                    "ac_lost", "interrupted", "runner_error"))
 EMPTY_CODES = frozenset(("connection_failed", "ac_unavailable", "runner_error", "interrupted"))
 U64 = (1 << 64) - 1
+EQUIPMENT_HOST = "equipment-check"  # manifest host of a run without a container (never M1 evidence)
 
 
 class RunFailure(Exception):
@@ -45,8 +46,20 @@ def validate_metadata(meta):
         raise ValueError("invalid mode")
     if set(meta["versions"]) != {"ardupilot", "container"} or not text(meta["versions"]["ardupilot"]):
         raise ValueError("invalid versions")
-    if not re.fullmatch(r"\S+@sha256:[a-fA-F0-9]{64}", meta["versions"]["container"]) or not text(meta["versions"]["container"]):
-        raise ValueError("container must be digest pinned")
+    container = meta["versions"]["container"]
+    if container is None:
+        # Equipment check (no container, for example native WSL): no image digest exists, so none
+        # is recorded. The reserved host value marks the run; plv refuses it as M1 evidence.
+        if meta["host"] != EQUIPMENT_HOST:
+            raise ValueError(f"a run without a container must use host {EQUIPMENT_HOST!r}")
+    else:
+        if not isinstance(container, str) or not re.fullmatch(r"\S+@sha256:[a-fA-F0-9]{64}", container) \
+                or not text(container):
+            raise ValueError("container must be digest pinned")
+        if container.endswith("@sha256:" + "0" * 64):
+            raise ValueError("container digest of zeros is not an image. Use --equipment-check without a container")
+        if meta["host"] == EQUIPMENT_HOST:
+            raise ValueError(f"host {EQUIPMENT_HOST!r} is reserved for runs without a container")
     if set(meta["git"]) != {"commit", "dirty"} or not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", meta["git"]["commit"]) or type(meta["git"]["dirty"]) is not bool:
         raise ValueError("invalid git provenance")
     sources = meta["input_sources"]

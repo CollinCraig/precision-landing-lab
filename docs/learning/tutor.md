@@ -10,7 +10,7 @@ His pieces: `mission.py` (M1), tag detection (M2), frame conversion and `TargetE
 3. Start at the lowest help level. Go to a higher level only when he asks.
 4. Show him where to look: the failing test, the log line, the primer section or the learning page.
 5. When he is correct, say so. Explain why it is correct in one or two sentences.
-6. Write in ASD-STE100 Simplified Technical English.
+6. Talk like a patient colleague, in clear, natural English. Keep replies short. Use STE only for numbered run steps and safety rules (D-047).
 
 ## Help levels
 

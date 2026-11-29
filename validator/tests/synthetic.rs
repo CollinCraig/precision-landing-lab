@@ -488,3 +488,38 @@ fn gcs_heartbeat_is_rejected() {
     fs::write(run.0.join("flight.tlog"), data).unwrap();
     run.invalid("expected ArduPilot quadrotor HEARTBEAT");
 }
+#[test]
+fn equipment_check_is_never_m1_evidence() {
+    let image = format!("\"container\":\"ubuntu@sha256:{}\"", "a".repeat(64));
+    // Review round 2, finding 4: a run without a container records no digest and the reserved
+    // host. plv checks the rest, then refuses it, also when the pilot reports success.
+    for code in [None, Some("mission_exception")] {
+        let run = Run::new();
+        if let Some(code) = code {
+            run.failure(code);
+        }
+        run.replace("manifest.json", &image, "\"container\":null");
+        run.replace("manifest.json", "\"synthetic-host\"", "\"equipment-check\"");
+        run.invalid("equipment check");
+        run.invalid(code.unwrap_or("success"));
+        let output = Command::new(env!("CARGO_BIN_EXE_plv"))
+            .arg("check")
+            .arg(&run.0)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("INVALID: equipment check"));
+        // The structural checks still run first: a broken tlog gives its own error.
+        fs::write(run.0.join("flight.tlog"), [0xfe]).unwrap();
+        assert!(!run.check().unwrap_err().contains("equipment check"));
+    }
+    let run = Run::new();
+    run.replace("manifest.json", &image, "\"container\":null");
+    run.invalid("null requires host equipment-check");
+    let run = Run::new();
+    run.replace("manifest.json", "\"synthetic-host\"", "\"equipment-check\"");
+    run.invalid("reserved for runs without a container");
+    let run = Run::new();
+    run.replace("manifest.json", &"a".repeat(64), &"0".repeat(64));
+    run.invalid("digest of zeros");
+}

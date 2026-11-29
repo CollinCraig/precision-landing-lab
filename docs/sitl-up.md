@@ -1,6 +1,6 @@
-# Start SITL with scripts/sitl-up
+# Start SITL under the power supervisor
 
-Use `scripts/sitl-up` to start the pinned ArduPilot Copter SITL binary. The script does not use MAVProxy.
+`python3 -m lab.supervise -- scripts/sitl-up` starts the pinned ArduPilot Copter SITL binary. The launcher script has no power check of its own: always start it this way. The script does not use MAVProxy.
 Run it inside the `landing-lab` container.
 
 ## Pins
@@ -10,6 +10,7 @@ Run it inside the `landing-lab` container.
 - The script checks both pins. It stops if a pin differs.
 - The script also checks that the source tree has no tracked changes. It compares `copter.parm` with the pinned revision.
 - The variables `SITL_SRC_COMMIT` and `SITL_BIN_SHA256` override the pins for tests only. The script prints a warning when you use them.
+- A build on another computer can have another binary hash (for example WSL, `docs/setup-wsl.md`). A run with `SITL_BIN_SHA256` is then an equipment check only. It is not acceptance evidence.
 
 ## Steps
 
@@ -17,9 +18,10 @@ Run it inside the `landing-lab` container.
 2. Go to the repository directory.
 3. Check that the firewall has "default deny (incoming)": `sudo ufw status verbose`. This step needs the owner or an approved step. The script does not change the firewall.
 4. Show the command: `scripts/sitl-up --print`.
-5. Start SITL: `scripts/sitl-up`. Keep this terminal open.
+5. Start SITL under the power supervisor: `python3 -m lab.supervise -- scripts/sitl-up`. Keep this terminal open. The supervisor starts SITL only on wall power. It stops SITL when AC power is lost (D-008, A4).
 6. In a second terminal, connect MAVProxy: `mavproxy.py --master=udpin:127.0.0.1:14550`.
-7. Stop SITL with Ctrl-C.
+7. Stop SITL with Ctrl-C. The supervisor stops the SITL process group.
+   If the supervisor stopped by `kill -9`, follow the recovery in `docs/setup-wsl.md`, section 6.
 
 ## Defaults
 

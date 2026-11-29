@@ -1,14 +1,12 @@
 # Contributing
 
-Procedures in this repository follow ASD-STE100 Simplified Technical English.
-
-Contributions to this repository are welcome.
+Contributions are welcome. Safety rules and numbered setup and run procedures in this repository follow ASD-STE100 Simplified Technical English (D-047); everything else, this page included, is plain English.
 
 ## What you can contribute
 
 This repository is the **platform**: the simulation tooling, the replay viewer, the run validator and CI. Pull requests for the platform are welcome.
 
-The landing logic is in a separate repository, `landing-pilot`. Collin Craig writes that code himself, by hand. Do not send code for the landing logic. Bug reports and ideas about it are welcome as issues.
+The landing logic goes in a separate repository, `landing-pilot`. Collin Craig will write that code himself, by hand; he hasn't written it yet. Do not send code for the landing logic. Bug reports and ideas about it are welcome as issues.
 
 ## How to propose a change
 

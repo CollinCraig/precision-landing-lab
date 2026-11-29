@@ -8,7 +8,8 @@ The platform repository holds the tools. Its path is in `.platform-path`. Run th
 
 1. Enter the container: `distrobox enter landing-lab`.
 2. Go to the platform repository.
-3. Start SITL: `scripts/sitl-up`. Keep this terminal open.
+3. Start SITL under the power supervisor: `python3 -m lab.supervise -- scripts/sitl-up`. Keep this terminal open.
+   The supervisor starts SITL only on wall power. It stops SITL when AC power is lost.
 4. Open a second terminal in the container.
 5. Connect MAVProxy: `mavproxy.py --master=udpin:127.0.0.1:14550`.
 

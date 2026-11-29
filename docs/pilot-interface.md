@@ -1,9 +1,9 @@
 # Pilot interface
 
-Procedures in this repository follow ASD-STE100 Simplified Technical English.
+Safety rules and numbered setup, run and check procedures follow ASD-STE100 Simplified Technical English (D-047). The rest is plain English.
 
 This page describes how the platform runs the owner's code (D-038).
-The owner's code is in a separate repository, `landing-pilot`. The platform never contains it.
+The owner's code goes in a separate repository, `landing-pilot`. The platform never contains it.
 
 ## Two repositories
 
@@ -70,7 +70,7 @@ python -m lab.run --pilot <folder> --profile sitl --runs <dir> --run-id <id> --s
 
 - `--pilot` starts `python -m lab.mission_child --pilot <folder>`. The runner adds the platform folder to `PYTHONPATH`.
 - `--pilot` and a command after `--` exclude each other. The command form stays for equipment tests.
-- The runner never starts SITL. The wall-power guard stays on.
+- The runner never starts SITL. The wall-power guard stays on. Under WSL it reads the Windows host power (`docs/setup-wsl.md`).
 - Without the flag, the environment variables `M1_PILOT` and `M1_PROFILE` choose the folder and the profile.
 
 ## What the owner sees when something fails
@@ -86,7 +86,7 @@ python -m lab.run --pilot <folder> --profile sitl --runs <dir> --run-id <id> --s
 
 - `tests/test_pilot_steps.py` has four classes: `Step1Tests` to `Step4Tests`. Each class is one step.
 - The tests run only when `M1_PILOT` is set, or through `scripts/learn step N`. Platform CI skips them.
-- The fake follows the real flight. The heartbeat says STANDBY from the start. Arming is refused until GPS has a fix and the EKF uses GPS.
+- The fake follows the recorded SITL flight. The heartbeat says STANDBY from the start. Arming is refused until GPS has a fix and the EKF uses GPS.
   The fake sends COMMAND_ACK and STATUSTEXT. A refusal sends the STATUSTEXT reason first, then the ACK.
 - Faults: no heartbeat, never ready, mode stuck, arm ACK accepted but no state change, arm refused, climb stuck,
   telemetry lost (no takeoff ACK), telemetry lost in HOLD, disarm stuck. The learner runs one fault with `scripts/learn fake --fault NAME`.
@@ -97,14 +97,14 @@ python -m lab.run --pilot <folder> --profile sitl --runs <dir> --run-id <id> --s
 
 | Command | Action |
 |---|---|
-| `scripts/learn init` | Create the pilot repository. Default `~/Projects/landing-pilot`. `--pilot <path>` or `LANDING_PILOT` changes the path. |
+| `scripts/learn init` | Create the pilot repository. Default `~/Projects/landing-pilot`. `--pilot <path>` or `LANDING_PILOT` changes the path. The path must be outside every Git repository. |
 | `scripts/learn status` | Run all steps. Show the next action. |
 | `scripts/learn step N` | Run the tests of step N. Show the first failure and the next action. |
 | `scripts/learn fake --fault NAME` | Run the mission once against the fake autopilot. Print the log and the result. |
 | `scripts/learn doctor` | Check the platform path, the platform pin and the interface number. |
 | `scripts/learn listen` | Print decoded messages from a running SITL (`--endpoint`) or from a tlog file (`--replay`). With no packets it says that SITL is probably not running. |
 
-`scripts/learn init` refuses a folder that is not empty. It adds no remote. It makes exactly one commit.
+`scripts/learn init` refuses a folder that is not empty. It also refuses a destination inside any Git repository (the platform or another one), and a folder that it cannot inspect for Git metadata. It changes nothing then. It adds no remote. It makes exactly one commit.
 The agent identity comes from D-036. `LEARN_AGENT_MODEL` sets the model name in the identity.
 The pilot repository also has a wrapper, `./learn`. It calls the platform tool with the right folder.
 
@@ -124,5 +124,5 @@ Change this when the platform has a public URL. Then a submodule is possible.
 
 ## Time base
 
-M1 measures the 5 s hold with the wall clock (`time.monotonic`). SITL runs at speed 1 in M1 (`scripts/sitl-up` uses `--speedup 1`).
+M1 measures the 5 s hold with the wall clock (`time.monotonic`). SITL runs at speed 1 in M1 (`scripts/sitl-up --print` shows `--speedup 1`).
 If a later milestone changes the speed, the pilot must read `time_boot_ms` from GLOBAL_POSITION_INT. Decide this before that change (review A-14).

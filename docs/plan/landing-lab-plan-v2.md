@@ -64,7 +64,7 @@ Durations are guides, not deadlines (D-037). Each step starts only when the step
 | 5 | Owner-written AI test agent vs random and structured search | Equal-budget comparison with repeats |
 | 6 | Indoor drone with truth rig (after purchase approval) | Same commit flies in SITL and indoors |
 
-The old M1–M5 milestones in `docs/milestones.md` stay valid inside steps 0, A and 1. Steps 2–6 replace the old post-M5 roadmap order.
+The old M1–M5 milestones in `docs/milestones.md` stay valid inside steps 0, A and 1. D-049 (2026-11-29) adds M1.5, a truth-mode landing in SITL, between M1 and M2. Steps 2–6 replace the old post-M5 roadmap order.
 
 ## 5. Application milestone (the smallest version)
 

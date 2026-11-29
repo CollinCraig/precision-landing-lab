@@ -1,7 +1,7 @@
 """Learning tool for the owner's pilot repository (D-038). Entry point: scripts/learn.
 
 Commands: init, status, step N, fake, listen, doctor. It never starts SITL and installs nothing.
-Messages to the owner follow ASD-STE100 Simplified Technical English.
+Messages are plain and direct: what happened and the next action (D-047).
 """
 import argparse
 import os
@@ -47,8 +47,8 @@ def git_env(identity=None):
     return env
 
 
-def git(*args, cwd, check=True, identity=None):
-    return subprocess.run(["git", *args], cwd=cwd, check=check, capture_output=True, text=True,
+def git(*args, cwd, check=True, identity=None, text=True):
+    return subprocess.run(["git", *args], cwd=cwd, check=check, capture_output=True, text=text,
                           env=git_env(identity))
 
 
@@ -68,22 +68,133 @@ def platform_commit():
         return None, False
 
 
+class InventoryError(Exception):
+    """Git names the platform repository, but a checkout of it cannot be located."""
+
+
+def git_path(raw, base):
+    """Decode a path from Git output or a Git file. Bytes stay exact: no newline translation."""
+    path = Path(os.fsdecode(raw))
+    return (path if path.is_absolute() else base / path).resolve()
+
+
+def main_checkout(common, gitdir):
+    """Return the main checkout of the repository. A bare repository returns its common directory.
+
+    Raise InventoryError when the main checkout uses a separate Git directory and the active
+    checkout is a linked one: Git records no path back to that main checkout.
+    """
+    try:
+        found = git("config", "--file", str(common / "config"), "--null", "--get-regexp",
+                    r"^core\.(bare|worktree)$", cwd=PLATFORM_ROOT, check=False, text=False)
+    except OSError as exc:
+        raise InventoryError(f"cannot run git config: {exc}") from None
+    if found.returncode not in (0, 1):  # 1: no such key
+        raise InventoryError("cannot read the repository config")
+    values = dict(entry.partition(b"\n")[::2] for entry in found.stdout.split(b"\0") if entry)
+    if b"core.worktree" in values:
+        return git_path(values[b"core.worktree"], common)
+    if values.get(b"core.bare", b"").lower() in (b"true", b"yes", b"on", b"1"):
+        return common
+    if common.name == ".git":
+        return common.parent
+    if gitdir == common:
+        return PLATFORM_ROOT.resolve()  # the active checkout is the main one
+    raise InventoryError("the main checkout uses a separate Git directory. Run init from the main checkout")
+
+
+def linked_checkouts(common):
+    """Read <common>/worktrees/<id>/gitdir. Each file holds "<checkout>/.git" and a newline.
+
+    An absent worktrees folder means no linked checkout. A record that cannot be read raises
+    InventoryError, so a bad record never hides a valid sibling.
+    """
+    admin_root = common / "worktrees"
+    try:
+        with os.scandir(admin_root) as entries:
+            admins = [Path(entry.path) for entry in entries]
+    except FileNotFoundError:
+        return set()
+    except OSError as exc:
+        raise InventoryError(f"cannot list {admin_root}: {exc.strerror}") from None
+    roots = set()
+    for admin in admins:
+        try:
+            with open(admin / "gitdir", "rb") as stream:
+                data = stream.read(65537)
+        except OSError as exc:
+            raise InventoryError(f"cannot read the checkout record {admin.name!r}: {exc.strerror}") from None
+        data = data.rstrip()  # Git also trims trailing white space; the path itself ends in ".git"
+        if not data or len(data) > 65536:
+            raise InventoryError(f"the checkout record {admin.name!r} is empty or too long")
+        roots.add(git_path(data, admin).parent)
+    return roots
+
+
+def _present(path):
+    """True when `path` exists (any type, links not followed). Unreadable: raise InventoryError."""
+    try:
+        os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise InventoryError(f"cannot inspect {path}: {exc.strerror}") from None
+
+
+def enclosing_git(path):
+    """Return the nearest folder at or above `path` with Git metadata, or None.
+
+    This inspects the path itself, not the records of Git: a damaged or missing checkout
+    record cannot hide a checkout. A `.git` entry of any type (a folder, a file with a gitdir
+    pointer, a link) marks a checkout. A folder with HEAD, objects and refs is a Git directory
+    (bare, or the separate Git directory of a checkout, also when it is named `.git`).
+    A folder that cannot be inspected raises InventoryError (fail closed).
+    """
+    for folder in (path, *path.parents):
+        if _present(folder / ".git"):
+            return folder
+        if all(_present(folder / name) for name in ("HEAD", "objects", "refs")):
+            return folder
+    return None
+
+
 def platform_roots():
     """Return every folder that the platform repository owns (D-038).
 
-    These are all checkouts from `git worktree list` and the common Git directory.
-    Without Git, the list holds the active checkout only.
+    These are the main checkout, every linked checkout and the common Git directory.
+    Without Git, or outside a Git repository, the list holds the active checkout only.
+    When Git names the repository but a checkout cannot be located, raise InventoryError:
+    init then refuses (fail closed). Paths are read as bytes, so a CR or LF in a path stays exact.
     """
     roots = {PLATFORM_ROOT.resolve()}
     try:
-        # -z ends each field with NUL, so a path that contains a line break stays whole.
-        for field in git("worktree", "list", "--porcelain", "-z", cwd=PLATFORM_ROOT).stdout.split("\0"):
-            if field.startswith("worktree "):
-                roots.add(Path(field[len("worktree "):]).resolve())
-        common = Path(git("rev-parse", "--git-common-dir", cwd=PLATFORM_ROOT).stdout.strip())
-        roots.add((PLATFORM_ROOT / common).resolve())  # an absolute path stays absolute
+        out = git("rev-parse", "--git-common-dir", "--git-dir", cwd=PLATFORM_ROOT, text=False).stdout
     except (OSError, subprocess.CalledProcessError):
-        pass
+        # No Git, or no repository. When Git metadata exists, discovery failed (for example a
+        # corrupt config or an unreadable gitdir pointer): refuse (review round 2, finding 3).
+        marker = enclosing_git(PLATFORM_ROOT.resolve())
+        if marker is not None:
+            raise InventoryError(f"{marker} has Git metadata, but Git cannot read the repository") from None
+        return roots
+    lines = out.split(b"\n")
+    if len(lines) != 3 or lines[2] or not all(lines[:2]):
+        raise InventoryError("git rev-parse gave an unexpected answer")
+    common, gitdir = (git_path(line, PLATFORM_ROOT) for line in lines[:2])
+    roots.add(common)  # an absolute path stays absolute
+    roots.add(main_checkout(common, gitdir))
+    try:
+        # -z ends each field with NUL, so a path that contains a line break stays whole.
+        out = git("worktree", "list", "--porcelain", "-z", cwd=PLATFORM_ROOT, text=False).stdout
+    except OSError as exc:
+        raise InventoryError(f"cannot run git worktree list: {exc}") from None
+    except subprocess.CalledProcessError:
+        # Git before 2.36 (for example 2.34 on Ubuntu 22.04) has no -z. Read the administrative files.
+        roots.update(linked_checkouts(common))
+        return roots
+    for field in out.split(b"\0"):
+        if field.startswith(b"worktree "):
+            roots.add(git_path(field[len(b"worktree "):], PLATFORM_ROOT))
     return roots
 
 
@@ -100,8 +211,22 @@ def init(dest):
     The rename fails when `dest` has files, so a second init cannot overwrite owner work.
     """
     dest = dest.resolve()
-    if inside_platform(dest):
+    try:
+        inside = inside_platform(dest)
+    except InventoryError as exc:
+        print(f"Stop. Cannot list every checkout of the platform repository: {exc}. Init changed nothing.")
+        return 1
+    if inside:
         print(f"Stop. {dest} is inside the platform repository. Choose a folder outside it. Init changed nothing.")
+        return 1
+    try:
+        repository = enclosing_git(dest)  # the destination itself, independent of Git records
+    except InventoryError as exc:
+        print(f"Stop. Cannot check the destination for Git metadata: {exc}. Init changed nothing.")
+        return 1
+    if repository is not None:
+        print(f"Stop. {dest} is inside the Git checkout or Git directory {repository}. "
+              "Choose a folder outside every Git repository. Init changed nothing.")
         return 1
     if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
         print(f"Stop. {dest} exists and is not an empty folder. Init changed nothing.")
