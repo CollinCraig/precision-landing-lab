@@ -6,7 +6,7 @@ Use this page on Windows with WSL2 and Ubuntu 22.04. The main setup (`docs/m1-co
 
 **Scope.** A native WSL run is an **equipment check**. It does not give v1 provenance: run format v1 needs a container image pinned by digest (`docs/run-format-m1.md`), and the SITL binary here has a local hash, not the pinned hash. The runner records the run as an equipment check, and `plv` refuses it as M1 evidence (D-046). Do not publish it as evidence. Acceptance runs use the pinned container (`docs/m1-container-setup.md`).
 
-This procedure was tested on 2026-11-29 from a new clone, with Git 2.34.1, Python 3.10.12, rustc 1.75.0 and Node 22.16.0.
+This procedure was tested on 2026-11-29 with a new clone of the platform, a new ArduPilot clone and a new package folder. The Ubuntu packages and the ArduPilot prerequisites were already on that computer, so steps 0 and the prerequisite step in section 2 were not tested from a clean system. Versions: Git 2.34.1, Python 3.10.12, rustc 1.75.0 and Node 22.16.0.
 
 ## 0. Install the tools (once)
 
@@ -28,13 +28,13 @@ All later commands start in `~/precision-landing-lab`.
 
 ## 2. Build the SITL binary
 
-The ArduPilot build tools must be installed: `Tools/environment_install/install-prereqs-ubuntu.sh` in the ArduPilot tree, after approval (it uses `sudo`).
-
 ```sh
 git clone --depth 1 --branch Copter-4.7.2 --recurse-submodules --shallow-submodules \
     https://github.com/ArduPilot/ardupilot.git ~/src/ardupilot
 cd ~/src/ardupilot
 git rev-parse HEAD        # must show fb773567896014da007bca58358704d4a0d8516f
+Tools/environment_install/install-prereqs-ubuntu.sh   # once; it uses sudo: get approval first
+. ~/.profile              # the prerequisite script adds the build tools to this file
 ./waf configure --board sitl
 ./waf copter
 cd ~/precision-landing-lab
