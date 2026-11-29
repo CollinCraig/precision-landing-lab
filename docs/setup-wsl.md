@@ -131,7 +131,7 @@ validator/target/debug/plv check "$HOME/lab-runs/$RUN_ID"
 - The runner refuses a digest of zeros. Do not invent a digest.
 - `plv` checks the run, then reports `INVALID: equipment check ...` and exits 3. This is correct: an equipment check is never M1 evidence. The end of the line shows the reported outcome.
 - The ArduPilot version records the local binary hash.
-- With the starter pilot, the run ends with `NotImplementedError: STEP 1`, and `plv` shows `reported: mission_exception`. This is correct until you write step 1.
+- With the starter pilot, the run ends with `NotImplementedError: STEP 1` before the first telemetry record. The result code is then `runner_error`, and the detail starts with `Before telemetry: mission_exception`. `plv` shows `reported: runner_error`. This is correct until you write step 1.
 
 ## Network
 
