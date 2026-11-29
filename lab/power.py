@@ -8,6 +8,7 @@ import base64
 from enum import Enum
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import threading
@@ -70,38 +71,63 @@ def under_wsl(osrelease=Path("/proc/sys/kernel/osrelease")):
 
 # GetSystemPowerStatus (kernel32): ACLineStatus 0 = offline, 1 = online, 255 = unknown.
 # BatteryFlag 128 = no system battery (desktop), 255 = unknown; other values describe a battery.
-# The script only reads. It prints one line every 0.5 s and ends when its output pipe closes.
+# The script only reads. It prints "ready", then answers each request "q <n>" with one
+# reading "power <n> <ACLineStatus> <BatteryFlag>". It ends when its input pipe closes.
 HOST_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 trap { exit 3 }
 Add-Type -Namespace LabPower -Name Host -MemberDefinition '[StructLayout(LayoutKind.Sequential)] public struct Status { public byte AC; public byte Battery; public byte Percent; public byte Saver; public int Life; public int Full; } [DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(out Status s);'
 $s = New-Object LabPower.Host+Status
-$end = (Get-Date).AddHours(25)
-while ((Get-Date) -lt $end) {
+$in = [Console]::In
+$out = [Console]::Out
+$out.WriteLine('ready')
+$out.Flush()
+while ($true) {
+    $q = $in.ReadLine()
+    if ($null -eq $q) { exit 0 }
+    if ($q -notmatch '^q [0-9]{1,9}$') { exit 4 }
+    $n = $q.Substring(2)
     if ([LabPower.Host]::GetSystemPowerStatus([ref]$s)) {
-        [Console]::Out.WriteLine("power $($s.AC) $($s.Battery)")
+        $out.WriteLine("power $n $($s.AC) $($s.Battery)")
     } else {
-        [Console]::Out.WriteLine("power error")
+        $out.WriteLine("power $n error")
     }
-    [Console]::Out.Flush()
-    Start-Sleep -Milliseconds 500
+    $out.Flush()
 }
 """
-POWERSHELL = ("powershell.exe", "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+# The supported WSL setup mounts C: at /mnt/c. Only this absolute path is used: a program
+# named powershell.exe earlier on the search path must not supply the reading (review round 2).
+POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+INTERVAL = 0.5  # seconds between requests
+MAX_AGE = 2.0  # an answer counts only while its request is at most this old (guard clock)
+STABLE_COUNT = 3  # admission needs this many consecutive AC-online answers (0.5 s apart)
+LINE_LIMIT = 64  # bytes in one helper line, line feed included
 
 
-def host_command(executable):
+def host_command(executable=POWERSHELL):
     encoded = base64.b64encode(HOST_SCRIPT.encode("utf-16-le")).decode("ascii")
     return [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
 
 
-def parse_host_line(line):
-    """Return (ACState, battery text) from one helper line. Anything unexpected is UNKNOWN."""
+def parse_host_line(line, seq):
+    """Return (ACState, text) from the answer to request `seq`. Anything unexpected is UNKNOWN.
+
+    The line must be complete (it ends in a line feed), at most LINE_LIMIT bytes, answer
+    request `seq`, and hold two status bytes (0..255).
+    """
+    if not line.endswith(b"\n") or len(line) > LINE_LIMIT:
+        return ACState.UNKNOWN, "incomplete or oversized host reading"
     parts = line.split()
-    if len(parts) != 3 or parts[0] != b"power" or not all(p.isdigit() and len(p) <= 3 for p in parts[1:]):
+    if len(parts) < 2 or parts[0] != b"power" or parts[1] != str(seq).encode():
+        return ACState.UNKNOWN, "unreadable host reading or an answer to another request"
+    if parts[2:] == [b"error"]:
+        return ACState.UNKNOWN, "GetSystemPowerStatus failed"
+    if len(parts) != 4 or not all(p.isdigit() and len(p) <= 3 for p in parts[2:]):
         return ACState.UNKNOWN, "unreadable host reading"
-    ac, battery = int(parts[1]), int(parts[2])
+    ac, battery = int(parts[2]), int(parts[3])
+    if ac > 255 or battery > 255:
+        return ACState.UNKNOWN, "host reading out of range"
     state = {0: ACState.OFFLINE, 1: ACState.ONLINE}.get(ac, ACState.UNKNOWN)
     if battery == 128:
         text = "no system battery"
@@ -110,6 +136,17 @@ def parse_host_line(line):
     else:
         text = "battery present"
     return state, text
+
+
+class PowerReaderError(RuntimeError):
+    """close() cannot confirm that the helper process and its reader thread stopped."""
+
+
+class _Bad(Exception):
+    def __init__(self, state, detail):
+        super().__init__(detail)
+        self.state = state
+        self.detail = detail
 
 
 def _stop_helper(process):
@@ -122,88 +159,188 @@ def _stop_helper(process):
 
 
 class WindowsHostPower:
-    """AC source for WSL: the Windows host's own power status, read continuously.
+    """AC source for WSL: the Windows host's own power status, by request and answer.
 
-    One helper process prints a reading every 0.5 s. A call returns the newest reading.
-    The first call waits up to `start_timeout` for it. A reading older than `max_age`,
-    a helper that cannot start or has ended, or an unreadable line returns UNKNOWN.
-    Call close() to stop the helper; the runner does this after each run.
+    One reader thread sends a numbered request every INTERVAL and waits for the matching
+    answer. Freshness uses this object's monotonic clock: an answer counts only when it
+    arrives within `max_age` of its request, so a delayed answer cannot pass as fresh.
+    The first problem (an offline or unknown answer, a late or missing answer, garbage, a
+    stopped helper) is kept until close(): a later online answer never erases it.
+    admit() returns ONLINE only after `stable` consecutive AC-online answers, the newest
+    one requested after admit() began. A call returns the current state.
+    Call close() to stop the helper; it raises PowerReaderError when it cannot confirm that.
     """
-    def __init__(self, command=None, max_age=3.0, start_timeout=10.0, clock=time.monotonic):
-        self.commands = [command] if command is not None else [host_command(name) for name in POWERSHELL]
+    def __init__(self, command=None, max_age=MAX_AGE, start_timeout=10.0, interval=INTERVAL,
+                 stable=STABLE_COUNT, clock=time.monotonic):
+        self.command = host_command() if command is None else command
         self.max_age = max_age
         self.start_timeout = start_timeout
+        self.interval = interval
+        self.stable = stable
         self.clock = clock
         self.lock = threading.Condition()
-        self.reading = None  # (ACState, battery text, clock time)
-        self.ended = False
+        self.answers = 0  # consecutive AC-online answers since the start
+        self.newest = None  # request time of the newest AC-online answer
+        self.bad = None  # (ACState, detail) of the first problem, kept until close()
+        self.closed = False
         self.process = None
-        self.detail = "Windows host power not read yet"
-        self._finalizer = None
         self.thread = None
+        self.detail = "Windows host power not read yet"
+        self._stop = threading.Event()
+        self._finalizer = None
 
-    def _start(self):
-        for command in self.commands:
-            try:
-                self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                stderr=subprocess.DEVNULL, start_new_session=True)
-                break
-            except OSError:
-                continue
-        if self.process is None:
-            self.ended = True
-            self.detail = "cannot start powershell.exe to read Windows host power"
+    def _fail(self, state, detail):  # call with the lock held
+        if self.bad is None:
+            self.bad = (state, detail)
+        self.lock.notify_all()
+
+    def _start(self):  # call with the lock held
+        try:
+            self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            self._fail(ACState.UNKNOWN, f"cannot start {self.command[0]} to read Windows host power")
             return
         self._finalizer = weakref.finalize(self, _stop_helper, self.process)
-        self.thread = threading.Thread(target=self._read, args=(self.process.stdout,), daemon=True)
+        self.thread = threading.Thread(target=self._poll, daemon=True)
         self.thread.start()
 
-    def _read(self, stream):
+    def _poll(self):
+        """Reader thread. It alone uses the helper pipes, and it closes them when it ends."""
+        process = self.process
+        output = process.stdout.fileno()
+        buffer = b""
+
+        def line_by(deadline):
+            nonlocal buffer
+            while b"\n" not in buffer:
+                if len(buffer) >= LINE_LIMIT:
+                    raise _Bad(ACState.UNKNOWN, "oversized Windows host power line")
+                left = deadline - self.clock()
+                if left <= 0 or self._stop.is_set():
+                    return None
+                if select.select([output], [], [], min(left, 0.1))[0]:
+                    chunk = os.read(output, 256)
+                    if not chunk:
+                        raise _Bad(ACState.UNKNOWN, "the Windows host power reader stopped")
+                    buffer += chunk
+            line, _, buffer = buffer.partition(b"\n")
+            return line + b"\n"
+
         try:
-            while True:
-                line = stream.readline(128)
-                if not line:
-                    break
-                state, text = parse_host_line(line)
+            ready = line_by(self.clock() + self.start_timeout)
+            if ready is None and self._stop.is_set():
+                return
+            if ready is None or ready.strip() != b"ready":
+                raise _Bad(ACState.UNKNOWN, "no ready line from the Windows host power helper")
+            seq = 0
+            while not self._stop.is_set():
+                seq += 1
+                sent = self.clock()
+                process.stdin.write(f"q {seq}\n".encode("ascii"))
+                process.stdin.flush()
+                line = line_by(sent + self.max_age)
+                if self._stop.is_set():
+                    return
+                if line is None:
+                    raise _Bad(ACState.UNKNOWN, f"no Windows host power answer within {self.max_age:g} s")
+                state, text = parse_host_line(line, seq)
+                if buffer:
+                    raise _Bad(ACState.UNKNOWN, "unrequested Windows host power output")
+                if state is not ACState.ONLINE:
+                    raise _Bad(state, f"Windows host: AC {state.value}, {text}")
                 with self.lock:
-                    self.reading = (state, text, self.clock())
+                    self.answers += 1
+                    self.newest = sent
+                    self.detail = f"Windows host: AC online, {text}"
                     self.lock.notify_all()
-        except (OSError, ValueError):
-            pass
+                self._stop.wait(max(sent + self.interval - self.clock(), 0))
+        except _Bad as exc:
+            with self.lock:
+                self._fail(exc.state, exc.detail)
+        except (OSError, ValueError) as exc:
+            with self.lock:
+                self._fail(ACState.UNKNOWN, f"the Windows host power reader stopped ({type(exc).__name__})")
         finally:
-            stream.close()
-        with self.lock:
-            self.ended = True
-            self.lock.notify_all()
+            for stream in (process.stdin, process.stdout):
+                try:
+                    stream.close()  # the helper ends when its input closes
+                except OSError:
+                    pass
+            with self.lock:
+                if not self.closed:
+                    self._fail(ACState.UNKNOWN, "the Windows host power reader stopped")
+
+    def _state(self):  # call with the lock held
+        if self.closed:
+            self.detail = "the Windows host power reader is closed"
+            return ACState.UNKNOWN
+        if self.bad is not None:
+            self.detail = self.bad[1]
+            return self.bad[0]
+        if self.newest is None:
+            self.detail = "no Windows host power reading"
+            return ACState.UNKNOWN
+        if self.clock() - self.newest > self.max_age:
+            self._fail(ACState.UNKNOWN, f"the newest Windows host power reading is older than {self.max_age:g} s")
+            self.detail = self.bad[1]
+            return ACState.UNKNOWN
+        return ACState.ONLINE
 
     def __call__(self):
+        """Return the current state. The first call starts the helper and waits for one answer."""
         with self.lock:
-            if self.process is None and not self.ended:
+            if self.process is None and self.bad is None and not self.closed:
                 self._start()
                 deadline = self.clock() + self.start_timeout
-                while self.reading is None and not self.ended and self.clock() < deadline:
+                while self.newest is None and self.bad is None and self.clock() < deadline:
                     self.lock.wait(min(0.1, max(deadline - self.clock(), 0)))
-            if self.ended:
-                if self.process is not None:
-                    self.detail = "the Windows host power reader stopped"
-                return ACState.UNKNOWN
-            if self.reading is None:
-                self.detail = "no Windows host power reading"
-                return ACState.UNKNOWN
-            state, text, when = self.reading
-            if self.clock() - when > self.max_age:
-                self.detail = f"the newest Windows host power reading is older than {self.max_age:g} s"
-                return ACState.UNKNOWN
-            self.detail = f"Windows host: AC {state.value}, {text}"
-            return state
+            return self._state()
+
+    def admit(self, timeout=None):
+        """Return ONLINE only after `stable` consecutive AC-online answers, the newest one
+        requested after this call began. Wait at most `timeout` (capped by start_timeout)."""
+        timeout = self.start_timeout if timeout is None else max(min(timeout, self.start_timeout), 0)
+        with self.lock:
+            begin = self.clock()
+            deadline = begin + timeout
+            if self.process is None and self.bad is None and not self.closed:
+                self._start()
+            while not self.closed and self.bad is None:
+                if self.answers >= self.stable and self.newest is not None and self.newest >= begin:
+                    break
+                left = deadline - self.clock()
+                if left <= 0:
+                    self.detail = (f"no {self.stable} consecutive AC-online Windows host readings "
+                                   f"within {timeout:g} s")
+                    return ACState.UNKNOWN
+                self.lock.wait(min(0.1, left))
+            return self._state()
 
     def close(self):
+        """Stop the helper and the reader thread. Raise PowerReaderError when not confirmed."""
         with self.lock:
-            self.ended = True  # from now on every call returns UNKNOWN
-        if self._finalizer is not None:
-            self._finalizer()
+            self.closed = True  # from now on every call returns UNKNOWN
+            self.lock.notify_all()
+        self._stop.set()
+        problems = []
         if self.thread is not None:
-            self.thread.join(2)  # the reader sees end of file after the helper stops
+            self.thread.join(3)
+            if self.thread.is_alive():
+                problems.append("the power reader thread still runs")
+        if self.process is not None:
+            try:
+                self.process.wait(timeout=1)  # it ends when the reader thread closes its input
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                try:
+                    self.process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    problems.append(f"the power helper (PID {self.process.pid}) did not exit")
+        if self._finalizer is not None and not problems:
+            self._finalizer.detach()
+        if problems:
+            raise PowerReaderError("; ".join(problems))
 
 
 def default_source():
@@ -212,9 +349,12 @@ def default_source():
 
 
 class WallPowerGuard:
-    """Check source() at each callback. Keep the first failure until disposal.
+    """Check the source at each callback. Keep the first failure until disposal.
 
-    The source must return ACState promptly. It must not change system state.
+    Admission phases (before_connect, before_launch) use source.admit(timeout) when the
+    source type has it (the Windows host reader: stable, fresh answers); else they call
+    source(). `deadline` (monotonic) limits an admission wait; the runner sets it to the
+    end of the run budget. The source must not change system state.
     This callback never signals, polls, waits for, or reaps the child process.
     The runner owns process cleanup and calls close() after the run.
     Create a new guard for a new run. Unknown power always fails; there is no bypass.
@@ -222,6 +362,7 @@ class WallPowerGuard:
     def __init__(self, source=None):
         self.source = default_source() if source is None else source
         self.failure = None
+        self.deadline = None
 
     def __call__(self, phase, process):
         if phase not in ("before_connect", "before_launch", "poll"):
@@ -229,7 +370,12 @@ class WallPowerGuard:
         if self.failure is not None:
             raise self.failure
         try:
-            state = self.source()
+            admit = getattr(type(self.source), "admit", None)
+            if phase != "poll" and admit is not None:
+                left = None if self.deadline is None else max(self.deadline - time.monotonic(), 0)
+                state = admit(self.source, left)
+            else:
+                state = self.source()
         except Exception:
             state = ACState.UNKNOWN
         if state is ACState.ONLINE:
@@ -249,16 +395,21 @@ class WallPowerGuard:
 
 
 def main():
-    """`python3 -m lab.power`: print the AC state. Exit 0 only on wall power (check before sitl-up)."""
+    """`python3 -m lab.power`: print the AC state. Exit 0 only on wall power (stable, fresh readings)."""
     source = default_source()
     try:
-        state = source()
+        admit = getattr(type(source), "admit", None)
+        state = admit(source) if admit is not None else source()
     except Exception:
         state = ACState.UNKNOWN
     finally:
         close = getattr(source, "close", None)
         if close is not None:
-            close()
+            try:
+                close()
+            except Exception as exc:
+                print(f"AC check cleanup failed: {exc}")
+                state = ACState.UNKNOWN
     detail = getattr(source, "detail", None) or "Linux /sys/class/power_supply"
     print(f"AC {state.value} ({detail})")
     return 0 if state is ACState.ONLINE else 1

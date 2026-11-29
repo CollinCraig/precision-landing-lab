@@ -1,60 +1,77 @@
+import io
 import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, call, patch
 
-import shutil
 
 from lab.link import RunFailure
 from lab import power
 from lab.power import ACState, WallPowerGuard, WindowsHostPower, parse_host_line, read_ac
 from lab.run import main, run, stop_child
+from lab.supervise import AC_LOST, REFUSED, main as supervise_main, supervise
 from test_runner import Fake, metadata, packet, RECEIVE_TWO, SUCCESS
 
 
-def helper(*lines, then="repeat", period=0.02):
-    """A stand-in for the PowerShell helper: print `lines`, then repeat the last, go silent, or exit."""
-    code = (f"import time\nlines = {list(lines)!r}\n"
-            f"for line in lines:\n    print(line, flush=True)\n    time.sleep({period})\n")
-    if then == "repeat":
-        code += f"while True:\n    print(lines[-1], flush=True)\n    time.sleep({period})\n"
-    elif then == "silent":
-        code += "time.sleep(60)\n"
+def helper(*answers, then="repeat", ready=True, delay=0.0):
+    """A stand-in for the PowerShell helper (same protocol): print "ready", then answer each
+    request "q <n>" with "power <n> <answer>". After the last answer: repeat it, go silent, or exit.
+    An answer that contains "<n>" is printed as it is, with <n> replaced. `delay` holds back each answer."""
+    code = (
+        "import sys, time\n"
+        f"answers, then, delay = {list(answers)!r}, {then!r}, {delay!r}\n"
+        f"if {ready!r}:\n    print('ready', flush=True)\n"
+        "index = 0\n"
+        "for line in sys.stdin:\n"
+        "    n = line.split()[1]\n"
+        "    if index >= len(answers) and then == 'exit':\n        sys.exit(0)\n"
+        "    if index >= len(answers) and then == 'silent':\n        time.sleep(60)\n"
+        "    answer = answers[min(index, len(answers) - 1)]\n"
+        "    index += 1\n"
+        "    time.sleep(delay)\n"
+        "    sys.stdout.write((answer.replace('<n>', n) if '<n>' in answer else f'power {n} {answer}') + '\\n')\n"
+        "    sys.stdout.flush()\n")
     return [sys.executable, "-u", "-c", code]
 
 
-DESKTOP = "power 1 128"  # AC online, no system battery
-LAPTOP_AC = "power 1 8"  # AC online, battery charging
-LAPTOP_BATTERY = "power 0 1"  # AC offline: the laptop runs on its battery
-UNKNOWN = "power 255 255"
+DESKTOP = "1 128"  # AC online, no system battery
+LAPTOP_AC = "1 8"  # AC online, battery charging
+LAPTOP_BATTERY = "0 1"  # AC offline: the laptop runs on its battery
+UNKNOWN = "255 255"
+FAST = dict(interval=0.02, max_age=1.0)  # test timing: one request every 20 ms
 
 
 class WindowsHostPowerTests(unittest.TestCase):
     """WSL shows no power supply. The guard reads the Windows host instead (no physical unplug needed:
-    the helper stand-in prints the same lines that GetSystemPowerStatus produces on each kind of host)."""
+    the helper stand-in gives the same answers that GetSystemPowerStatus gives on each kind of host)."""
 
     def host(self, command, **kwargs):
-        source = WindowsHostPower(command, **kwargs)
+        source = WindowsHostPower(command, **{**FAST, **kwargs})
         self.addCleanup(source.close)
         return source
 
     def test_parse_host_line(self):
-        cases = ((b"power 1 128\r\n", ACState.ONLINE, "no system battery"), (b"power 1 8\n", ACState.ONLINE, "battery present"),
-                 (b"power 0 1\n", ACState.OFFLINE, "battery present"), (b"power 255 255\n", ACState.UNKNOWN, "battery status unknown"),
-                 (b"power error\n", ACState.UNKNOWN, None), (b"power 1\n", ACState.UNKNOWN, None),
-                 (b"power -1 128\n", ACState.UNKNOWN, None), (b"power 1 1280\n", ACState.UNKNOWN, None),
+        cases = ((b"power 7 1 128\r\n", ACState.ONLINE, "no system battery"), (b"power 7 1 8\n", ACState.ONLINE, "battery present"),
+                 (b"power 7 0 1\n", ACState.OFFLINE, "battery present"), (b"power 7 255 255\n", ACState.UNKNOWN, "battery status unknown"),
+                 (b"power 7 error\n", ACState.UNKNOWN, "failed"), (b"power 7 1\n", ACState.UNKNOWN, None),
+                 (b"power 7 -1 128\n", ACState.UNKNOWN, None), (b"power 7 1 1280\n", ACState.UNKNOWN, None),
+                 (b"power 7 1 999\n", ACState.UNKNOWN, "out of range"), (b"power 7 256 128\n", ACState.UNKNOWN, "out of range"),
+                 (b"power 6 1 128\n", ACState.UNKNOWN, "another request"), (b"power 1 128\n", ACState.UNKNOWN, None),
+                 (b"power 7 1 128", ACState.UNKNOWN, "incomplete"), (b"power 7 1 128 " + b" " * 60 + b"\n", ACState.UNKNOWN, "oversized"),
                  (b"\xff\n", ACState.UNKNOWN, None), (b"", ACState.UNKNOWN, None))
         for line, state, text in cases:
             with self.subTest(line=line):
-                got, got_text = parse_host_line(line)
+                got, got_text = parse_host_line(line, 7)
                 self.assertIs(got, state)
                 if text:
-                    self.assertEqual(got_text, text)
+                    self.assertIn(text, got_text)
 
     def test_desktop_without_battery_passes(self):
         guard = WallPowerGuard(self.host(helper(DESKTOP)))
@@ -63,7 +80,7 @@ class WindowsHostPowerTests(unittest.TestCase):
         self.assertIn("no system battery", guard.source.detail)
 
     def test_laptop_on_ac_passes(self):
-        for line in (LAPTOP_AC, "power 1 1"):
+        for line in (LAPTOP_AC, "1 1"):
             with self.subTest(line=line):
                 guard = WallPowerGuard(self.host(helper(line)))
                 guard("before_connect", None)
@@ -102,8 +119,8 @@ class WindowsHostPowerTests(unittest.TestCase):
         self.assertIn("offline at poll", caught.exception.detail)
 
     def test_lost_host_readings_fail(self):
-        cases = (("helper ended", helper(DESKTOP, then="exit"), "stopped"),
-                 ("helper silent", helper(DESKTOP, then="silent"), "older than"))
+        cases = (("helper ended", helper(DESKTOP, DESKTOP, DESKTOP, then="exit"), "stopped"),
+                 ("helper silent", helper(DESKTOP, DESKTOP, DESKTOP, then="silent"), "no Windows host power answer|older than"))
         for name, command, text in cases:
             with self.subTest(name):
                 guard = WallPowerGuard(self.host(command, max_age=0.3))
@@ -114,12 +131,15 @@ class WindowsHostPowerTests(unittest.TestCase):
                         guard("poll", object())
                         time.sleep(0.02)
                 self.assertEqual(caught.exception.code, "ac_lost")
-                self.assertIn(text, caught.exception.detail)
+                self.assertRegex(caught.exception.detail, text)
 
     def test_no_first_reading_blocks(self):
         cases = (("cannot start", ["/nonexistent/powershell.exe"], "cannot start"),
-                 ("no output", [sys.executable, "-c", "import time; time.sleep(60)"], "no Windows host power reading"),
-                 ("garbage", helper("hello"), "unknown"))
+                 ("no output", [sys.executable, "-c", "import time; time.sleep(60)"], "unknown"),
+                 ("no ready line", helper(DESKTOP, ready=False), "unknown"),
+                 ("garbage", helper("<n> hello"), "unreadable"),
+                 ("out of range", helper("1 999"), "out of range"),
+                 ("oversized", helper("power <n> 1 128" + " " * 60), "oversized"))
         for name, command, text in cases:
             with self.subTest(name):
                 start = time.monotonic()
@@ -130,13 +150,113 @@ class WindowsHostPowerTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "ac_unavailable")
                 self.assertIn(text, caught.exception.detail)
 
+    def test_delayed_answer_is_not_fresh(self):
+        """Review round 2, finding 2: a delayed reader renewed an old online sample after the age limit."""
+        source = self.host(helper(DESKTOP, delay=0.8), max_age=0.25)
+        start = time.monotonic()
+        self.assertIs(source.admit(), ACState.UNKNOWN)
+        self.assertLess(time.monotonic() - start, 0.8)  # refused at the age limit, not at the late answer
+        self.assertIn("no Windows host power answer within 0.25 s", source.detail)
+        time.sleep(1)  # the late answer arrives now: it must not count
+        self.assertIs(source(), ACState.UNKNOWN)
+        guard = WallPowerGuard(self.host(helper(DESKTOP, delay=0.8), max_age=0.25))
+        with self.assertRaises(RunFailure):
+            guard("before_connect", None)
+
+    def test_recovery_between_checks_does_not_erase_a_loss(self):
+        """Review round 2, finding 2: online, offline, unknown, online between two checks let the run go on."""
+        sequence = (DESKTOP, DESKTOP, DESKTOP, LAPTOP_BATTERY, UNKNOWN, DESKTOP)
+        for phase, code in (("before_launch", "ac_unavailable"), ("poll", "ac_lost")):
+            with self.subTest(phase):
+                source = self.host(helper(*sequence))
+                guard = WallPowerGuard(source)
+                guard("before_connect", None)
+                deadline = time.monotonic() + 2
+                while source.bad is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.2)  # the helper would answer online again now
+                with self.assertRaises(RunFailure) as caught:
+                    guard(phase, object())
+                self.assertEqual(caught.exception.code, code)
+                self.assertIn("AC source is offline", caught.exception.detail)  # the first problem stays
+                self.assertIs(source(), ACState.OFFLINE)
+
+    def test_admission_needs_consecutive_fresh_online_readings(self):
+        """3 consecutive AC-online answers (0.5 s apart in use), the newest requested after the call began."""
+        for first in (UNKNOWN, LAPTOP_BATTERY):
+            with self.subTest(first=first):
+                source = self.host(helper(first, DESKTOP))
+                self.assertIsNot(source.admit(1), ACState.ONLINE)  # no recovery inside one reader
+        source = self.host(helper(DESKTOP), interval=0.2)
+        start = time.monotonic()
+        self.assertIs(source.admit(), ACState.ONLINE)
+        self.assertGreaterEqual(time.monotonic() - start, 0.4)  # three answers, 0.2 s apart
+        self.assertGreaterEqual(source.answers, power.STABLE_COUNT)
+        begin = time.monotonic()
+        self.assertIs(source.admit(), ACState.ONLINE)
+        self.assertGreaterEqual(source.newest, begin)  # a new answer for each admission
+        self.assertEqual((power.STABLE_COUNT, power.INTERVAL), (3, 0.5))
+        guard = WallPowerGuard(self.host(helper(DESKTOP, DESKTOP, UNKNOWN, DESKTOP)))
+        with self.assertRaises(RunFailure):
+            guard("before_connect", None)
+
+    def test_admission_wait_stays_inside_the_run_budget(self):
+        """Review round 2, finding 6: a silent helper used the full start wait on a short run."""
+        silent = [sys.executable, "-c", "import time; time.sleep(60)"]
+        guard = WallPowerGuard(self.host(silent, start_timeout=10))
+        guard.deadline = time.monotonic() + 0.5
+        start = time.monotonic()
+        with self.assertRaises(RunFailure):
+            guard("before_connect", None)
+        self.assertLess(time.monotonic() - start, 1)  # the admission wait ends at the run deadline
+        source = self.host(silent, start_timeout=10)
+        start = time.monotonic()
+        factory = Mock()
+        with tempfile.TemporaryDirectory() as root:
+            _, result = run(Path(root), metadata("budget"), ["unused"], factory=factory,
+                            guard=WallPowerGuard(source), timeout=0.5)
+        factory.assert_not_called()
+        self.assertLess(time.monotonic() - start, 3)  # 0.5 s budget, plus at most 1 s to stop a silent helper
+        self.assertEqual(result["failure_reason"]["code"], "ac_unavailable")
+
     def test_close_stops_the_helper(self):
         source = self.host(helper(DESKTOP))
         self.assertIs(source(), ACState.ONLINE)
         process = source.process
         source.close()
         self.assertIsNotNone(process.poll())
+        self.assertFalse(source.thread.is_alive())
         self.assertIs(source(), ACState.UNKNOWN)  # a closed reader never reports wall power
+
+    def test_close_reports_unconfirmed_cleanup_and_the_run_keeps_its_failure(self):
+        """Review round 2, finding 6: cleanup ignored a timeout and never checked the reader thread."""
+        source = self.host(helper(DESKTOP))
+        self.assertIs(source(), ACState.ONLINE)
+        real = source.process
+        stuck = Mock(wraps=real, pid=real.pid)
+        stuck.wait.side_effect = subprocess.TimeoutExpired("helper", 1)
+        source.process = stuck
+        with self.assertRaises(power.PowerReaderError) as caught:
+            source.close()
+        self.assertIn("did not exit", str(caught.exception))
+        source.process = real  # the cleanup at the end of the test uses the real process
+        real.kill()
+        real.wait()
+
+        class Failing(WallPowerGuard):
+            def close(self):
+                raise power.PowerReaderError("the power reader thread still runs")
+
+        with tempfile.TemporaryDirectory() as root:
+            _, result = run(Path(root), metadata("cleanup"), ["unused"], factory=lambda _: Fake(),
+                            guard=Failing(lambda: ACState.OFFLINE))
+        self.assertEqual(result["failure_reason"]["code"], "ac_unavailable")  # the original failure stays
+        self.assertIn("Guard close: the power reader thread still runs", result["failure_reason"]["detail"])
+
+    def test_only_the_absolute_system_powershell_is_used(self):
+        """Review round 2, finding 5: a powershell.exe earlier on the search path must not answer."""
+        self.assertEqual(power.POWERSHELL, "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+        self.assertEqual(WindowsHostPower().command[0], power.POWERSHELL)
 
     def test_default_source(self):
         with tempfile.TemporaryDirectory() as root:
@@ -184,17 +304,118 @@ class WindowsHostPowerTests(unittest.TestCase):
                     patch("builtins.print") as shown:
                 self.assertEqual(power.main(), code)
                 self.assertIn(state.value, shown.call_args.args[0])
+        for answer, code in ((DESKTOP, 0), (UNKNOWN, 1), (LAPTOP_BATTERY, 1)):
+            with self.subTest(answer=answer), patch("builtins.print") as shown, \
+                    patch("lab.power.default_source", return_value=WindowsHostPower(helper(answer), **FAST)):
+                self.assertEqual(power.main(), code)
+                self.assertIn("Windows host", shown.call_args.args[0])
 
-    @unittest.skipUnless(power.under_wsl() and any(shutil.which(p) or os.path.exists(p) for p in power.POWERSHELL),
-                         "needs WSL with Windows interop")
+    @unittest.skipUnless(power.under_wsl() and os.path.exists(power.POWERSHELL), "needs WSL with Windows interop")
     def test_real_windows_host_reading(self):
-        source = self.host(None)
-        state = source()
-        print(f"\n  real host: {source.detail}", file=sys.stderr)
-        self.assertIn(state, (ACState.ONLINE, ACState.OFFLINE))  # a WSL host always knows its AC line
+        """Host compatibility, separate from guard correctness: the CLI must agree with the reading.
+        This test passes on a host that reports unknown power; then the CLI must refuse."""
+        source = WindowsHostPower()
+        self.addCleanup(source.close)
+        state = source.admit()
+        print(f"\n  real host: AC {state.value} ({source.detail})", file=sys.stderr)
         process = source.process
         source.close()
         self.assertIsNotNone(process.poll())
+        self.assertFalse(source.thread.is_alive())
+        with patch("builtins.print"):
+            self.assertEqual(power.main() == 0, state is ACState.ONLINE)
+
+
+class SuperviseTests(unittest.TestCase):
+    """Review round 2, finding 1: after AC loss, SITL must stop too. lab.supervise owns its process group.
+    The tests use a harmless stand-in command, not SITL."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def stand_in(self, marker, exit_code=None):
+        """A leader that ignores SIGTERM and starts a descendant that ignores it too (both write their PIDs)."""
+        descendant = ('import json,os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); '
+                      f'open({str(marker) + ".tmp"!r},"w").write(json.dumps([os.getppid(),os.getpid()])); '
+                      f'os.replace({str(marker) + ".tmp"!r},{str(marker)!r}); time.sleep(30)')
+        code = ('import os,subprocess,sys,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+                f'subprocess.Popen([sys.executable,"-c",{descendant!r}])\n'
+                f'while not os.path.exists({str(marker)!r}):\n    time.sleep(0.01)\n')
+        code += f"sys.exit({exit_code})\n" if exit_code is not None else "time.sleep(30)\n"
+        return [sys.executable, "-c", code]
+
+    def assert_stopped(self, marker):
+        for pid in json.loads(marker.read_text()):
+            stat = Path(f"/proc/{pid}/stat")
+            deadline = time.monotonic() + 1
+            while stat.exists() and stat.read_text().split()[2] != "Z" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(not stat.exists() or stat.read_text().split()[2] == "Z", f"Process {pid} still executes")
+
+    def test_refuses_to_start_without_wall_power(self):
+        for state in (ACState.OFFLINE, ACState.UNKNOWN):
+            with self.subTest(state=state):
+                launch = Mock()
+                out = io.StringIO()
+                self.assertEqual(supervise(["unused"], guard=WallPowerGuard(lambda: state), popen=launch, out=out),
+                                 REFUSED)
+                launch.assert_not_called()
+                self.assertIn("refused to start: ac_unavailable", out.getvalue())
+
+    def test_ac_loss_stops_the_whole_group(self):
+        marker = self.root / "pids.json"
+        source = Mock(side_effect=lambda: ACState.OFFLINE if marker.exists() else ACState.ONLINE)
+        source.close = Mock()
+        out = io.StringIO()
+        start = time.monotonic()
+        code = supervise(self.stand_in(marker), guard=WallPowerGuard(source), grace=0.2, out=out)
+        self.assertEqual(code, AC_LOST)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assert_stopped(marker)
+        leader = json.loads(marker.read_text())[0]
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(leader, os.WNOHANG)  # reaped
+        self.assertIn("stopping process group", out.getvalue())
+        self.assertIn("ac_lost", out.getvalue())
+        source.close.assert_called_once_with()
+
+    def test_host_reader_loss_stops_the_group(self):
+        marker = self.root / "pids.json"
+        source = WindowsHostPower(helper(*[DESKTOP] * 20, LAPTOP_BATTERY), **FAST)
+        code = supervise(self.stand_in(marker), guard=WallPowerGuard(source), grace=0.2, out=io.StringIO())
+        self.assertEqual(code, AC_LOST)
+        self.assert_stopped(marker)
+        self.assertIsNotNone(source.process.poll())  # the helper stopped too
+        self.assertFalse(source.thread.is_alive())
+
+    def test_group_members_stop_when_the_leader_ends(self):
+        marker = self.root / "pids.json"
+        code = supervise(self.stand_in(marker, exit_code=7), guard=WallPowerGuard(lambda: ACState.ONLINE),
+                         grace=0.2, out=io.StringIO())
+        self.assertEqual(code, 7)
+        self.assert_stopped(marker)  # the descendant did not outlive the supervisor
+
+    def test_signal_stops_the_group(self):
+        marker = self.root / "pids.json"
+        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        code = supervise(self.stand_in(marker), guard=WallPowerGuard(lambda: ACState.ONLINE), grace=0.2,
+                         out=io.StringIO())
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assert_stopped(marker)
+        self.assertIsNot(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)  # handlers restored
+
+    def test_cli_installs_guard(self):
+        with patch("lab.supervise.WallPowerGuard", return_value=WallPowerGuard(lambda: ACState.UNKNOWN)) as constructor, \
+                patch("lab.supervise.subprocess.Popen") as launch, patch("sys.stderr", io.StringIO()):
+            self.assertEqual(supervise_main(["--", "scripts/sitl-up"]), REFUSED)
+        constructor.assert_called_once_with()
+        launch.assert_not_called()
+        with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            supervise_main([])
 
 
 class PowerTests(unittest.TestCase):

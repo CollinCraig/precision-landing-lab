@@ -82,14 +82,41 @@ attribute. Reads use local sysfs files. No external commands or system changes o
 
 Under WSL (the kernel release names Microsoft) the Linux side shows no power
 supply, and a laptop battery stays hidden. The guard reads the Windows host
-instead: one read-only `powershell.exe` helper calls `GetSystemPowerStatus`
-every 0.5 s. `ACLineStatus` 1 is online (a desktop with no battery, or a laptop
-on its adapter); 0 is offline (on battery); any other value is unknown. The
-first check waits up to 10 s for a reading. A reading older than 3 s, a helper
-that cannot start or has stopped, or an unreadable line is unknown. The runner
-stops the helper after the run (`guard.close()`); the helper also ends when its
-output pipe closes. There is no bypass variable. `python3 -m lab.power` prints
-the state and exits 0 only on wall power: run it before `scripts/sitl-up`.
+instead: one read-only helper, started only from the absolute path
+`/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe` (never from the
+search path), calls `GetSystemPowerStatus`. The reader thread sends a numbered
+request every 0.5 s (`q <n>`) and waits for the matching answer
+(`power <n> <ACLineStatus> <BatteryFlag>`). `ACLineStatus` 1 is online (a desktop
+with no battery, or a laptop on its adapter); 0 is offline (on battery); any
+other value is unknown.
+
+- Freshness uses the guard's own monotonic clock, not a time from the helper.
+  An answer counts only when it arrives within 2 s of its request. A late answer,
+  a missing answer, the newest answer older than 2 s, a wrong request number,
+  an incomplete or oversized line (more than 64 bytes), a status byte above 255,
+  garbage, or a helper that cannot start or has stopped is unknown.
+- The first offline or unknown result is kept until `close()`. A later online
+  answer never erases it.
+- Admission (`before_connect`, `before_launch`) needs 3 consecutive AC-online
+  answers, 0.5 s apart (1 s or more from the first to the third), and the newest
+  answer requested after the admission check began. The wait for this is limited
+  to the remaining run budget and to 10 s.
+- The runner stops the helper after the run (`guard.close()`); the helper also
+  ends when its input pipe closes. `close()` raises when it cannot confirm that
+  the helper exited and the reader thread stopped. The runner then keeps the
+  original failure and adds the cleanup failure to its detail.
+
+There is no bypass variable. `python3 -m lab.power` prints the state and exits 0
+only after the same admission check passes.
+
+SITL is a separate process that the runner does not start. Start it under the
+power supervisor: `python3 -m lab.supervise -- scripts/sitl-up`. The supervisor
+uses the same guard and starts the command in a new process group that it owns.
+After AC loss, unknown power or a lost reading, it stops that whole group (TERM,
+grace, KILL) and reaps the leader. It never signals other processes. Ctrl-C,
+SIGTERM and SIGHUP stop the group in the same way. Exit status: 3 when power
+refuses the start, 4 when AC loss stopped the command, 5 when cleanup cannot be
+confirmed, else the status of the command.
 
 Offline or unknown status prevents connection and child launch. During a run,
 either status stops the child process group. The runner writes the failure

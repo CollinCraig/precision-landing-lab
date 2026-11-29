@@ -63,10 +63,14 @@ MAVProxy 1.8.75 and pymavlink 2.4.50 are the versions in the lock file. pip reso
 The runner refuses to start without wall power (D-008). WSL shows no power supply in `/sys/class/power_supply`, and it hides a laptop battery. Under WSL the guard reads the Windows host power (`GetSystemPowerStatus`) instead:
 
 - A desktop with no battery, or a laptop on its adapter: the guard accepts the run.
-- A laptop on battery: the guard refuses the run. When you unplug during a run, the runner stops the pilot (`ac_lost`).
+- A laptop on battery: the guard refuses the run.
 - Unknown power, or no reading: the guard refuses the run. There is no bypass.
+- The guard accepts a start only after 3 consecutive AC-online readings, 0.5 s apart. Each reading must arrive within 2 s of its request.
+- After one offline, unknown, late or missing reading, the guard refuses until you start again. A later online reading does not cancel it.
+- When you unplug during a run, the runner stops the pilot. The result code is `ac_lost`. Before the first telemetry record, the code is `runner_error`, and the detail contains `ac_lost`.
+- `scripts/sitl-up` has no power check. Always start it under `lab.supervise` (section 6). The supervisor stops SITL when the power check fails.
 
-Do this check before you start SITL. `scripts/sitl-up` itself has no power check.
+Do this check first:
 
 ```sh
 python3 -m lab.power      # must show "AC online (Windows host: AC online, ...)" and exit 0
@@ -93,10 +97,13 @@ Make the pilot folder once: `scripts/learn init` (it creates `~/Projects/landing
 
 ```sh
 cd ~/precision-landing-lab
-python3 -m lab.power && SITL_BIN_SHA256="$(cat local/sitl-bin.sha256)" scripts/sitl-up
+SITL_BIN_SHA256="$(cat local/sitl-bin.sha256)" python3 -m lab.supervise -- scripts/sitl-up
 ```
 
-The warning line about `SITL_BIN_SHA256` is correct: the local hash differs from the pin. The commit check and the source checks stay on.
+- The supervisor starts SITL only after the power check passes. It checks power every 0.1 s.
+- On AC loss, unknown power or a lost reading, it stops the SITL process group and exits with status 4. This also applies during a manual MAVProxy flight.
+- Ctrl-C or closing the terminal stops the SITL process group.
+- The warning line about `SITL_BIN_SHA256` is correct: the local hash differs from the pin. The commit check and the source checks stay on.
 
 **Terminal B**, optional manual flight with MAVProxy:
 

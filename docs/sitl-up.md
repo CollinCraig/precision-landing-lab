@@ -18,9 +18,9 @@ Run it inside the `landing-lab` container.
 2. Go to the repository directory.
 3. Check that the firewall has "default deny (incoming)": `sudo ufw status verbose`. This step needs the owner or an approved step. The script does not change the firewall.
 4. Show the command: `scripts/sitl-up --print`.
-5. Start SITL: `scripts/sitl-up`. Keep this terminal open.
+5. Start SITL under the power supervisor: `python3 -m lab.supervise -- scripts/sitl-up`. Keep this terminal open. The supervisor starts SITL only on wall power. It stops SITL when AC power is lost (D-008, A4).
 6. In a second terminal, connect MAVProxy: `mavproxy.py --master=udpin:127.0.0.1:14550`.
-7. Stop SITL with Ctrl-C.
+7. Stop SITL with Ctrl-C. The supervisor stops the SITL process group.
 
 ## Defaults
 

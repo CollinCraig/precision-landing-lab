@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .link import Connection, Evidence, RECEIVE_TYPES, RunFailure, open_link
 from .pilot_api import PROFILES, pilot_command
+from . import power as _power
 from .power import WallPowerGuard
 
 
@@ -83,6 +84,8 @@ def run(root, metadata, command, *, endpoint="udpin:127.0.0.1:14550",
     transport = process = selector = None
     failure = None
     deadline = time.monotonic() + timeout
+    if isinstance(guard, _power.WallPowerGuard):
+        guard.deadline = deadline  # an admission wait never passes the run budget
     previous_handlers = {}
     launching = False
     pending_signal = None
@@ -257,7 +260,10 @@ def run(root, metadata, command, *, endpoint="udpin:127.0.0.1:14550",
                 try:
                     close_guard()  # stops a power reader helper (WSL)
                 except Exception as exc:
-                    failure = failure or RunFailure("runner_error", f"Guard close: {exc}")
+                    # Keep the original failure (for example ac_lost) and add the cleanup failure.
+                    note = f"Guard close: {exc}"
+                    failure = (RunFailure("runner_error", note) if failure is None
+                               else RunFailure(failure.code, f"{failure.detail}; {note}"))
             if transport is not None:
                 try:
                     transport.close()
