@@ -40,7 +40,8 @@ Start SITL only under the power supervisor (D-008): this script has no power che
   --port PORT        UDP port of SERIAL0 on 127.0.0.1 (default 14550). Use another port when a second
                      SITL runs on this computer. Each port has its own lock file and work directory.
   --instance N       SITL instance number, 0 to 9 (default 0). Instance N moves the other SITL ports
-                     (for example RC input, UDP 5501) by 10 times N. Give a second SITL its own number.
+                     (for example RC input, UDP 5501) by 10 times N. Give a second SITL its own number:
+                     only one SITL uses an instance number on one network at a time.
   --no-wipe          Keep the parameters in the work directory.
   --workdir DIR      Work directory (default: \$HOME/sitl-run, or \$HOME/sitl-run-PORT with --port).
                      Only one SITL uses a work directory at a time.
@@ -50,7 +51,8 @@ Start SITL only under the power supervisor (D-008): this script has no power che
   --param-file FILE  Add a parameter defaults file after copter.parm. You can repeat this option.
   -h, --help         Show this text.
 Environment: SITL_SRC_DIR (default \$HOME/src/ardupilot), SITL_WORKDIR, SITL_LOCK_FILE,
-SITL_ENDPOINT_LOCK_FILE. A sweep or test that reserved the port sets SITL_ENDPOINT_RESERVED=1.
+SITL_ENDPOINT_LOCK_FILE (extra lock files: the lock files of the port in the lock folder are always
+used too). A sweep or test that reserved the port puts its token in SITL_ENDPOINT_RESERVED.
 The script checks the source commit, the source tree, copter.parm and the binary SHA-256 before it starts.
 SERIAL0 is udpclient:127.0.0.1:14550 (or the port of --port). Connect MAVProxy with --master=udpin:127.0.0.1:14550.
 USAGE
@@ -90,9 +92,14 @@ SERIAL0="udpclient:127.0.0.1:$PORT"
 # One SITL for each port. The default port keeps the lock file name of earlier versions.
 LOCK_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache}"
 port_lock() { if [ "$1" -eq 14550 ]; then printf '%s/sitl-up.lock' "$LOCK_DIR"; else printf '%s/sitl-up-%s.lock' "$LOCK_DIR" "$1"; fi; }
-LOCK_FILE="${SITL_LOCK_FILE:-$(port_lock "$PORT")}"
+# The lock file of the port in the lock folder is always held. SITL_LOCK_FILE names an extra lock of
+# the caller, never a replacement: a reader with the default settings must still see this launcher.
+PORT_LOCK="$(port_lock "$PORT")"
+LOCK_FILE="${SITL_LOCK_FILE:-$PORT_LOCK}"
 # A sweep or test reserves the port with this lock before it binds a receiver (lab/endpoint.py).
-ENDPOINT_LOCK="${SITL_ENDPOINT_LOCK_FILE:-$LOCK_DIR/sitl-endpoint-$PORT.lock}"
+# SITL_ENDPOINT_LOCK_FILE is an extra lock in the same way.
+PORT_ENDPOINT_LOCK="$LOCK_DIR/sitl-endpoint-$PORT.lock"
+ENDPOINT_LOCK="${SITL_ENDPOINT_LOCK_FILE:-$PORT_ENDPOINT_LOCK}"
 OUT_PORT=""
 if [ -n "$UDP_OUT" ]; then
   [[ "$UDP_OUT" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]] || die "--udp-out must be 127.0.0.1:PORT"
@@ -102,6 +109,16 @@ if [ -n "$UDP_OUT" ]; then
   OUT_PORT=$((10#$port))
 fi
 [[ "$INSTANCE" =~ ^[0-9]$ ]] || die "--instance must be a whole number from 0 to 9"
+# One SITL for each instance number on one network: instance N binds RC input on UDP 5501 + 10 * N,
+# whatever the SERIAL0 port is. UDP ports are per network namespace, so the lock names the namespace.
+NETWORK="$(readlink /proc/self/ns/net 2>/dev/null | tr -cd '0-9')"
+INSTANCE_LOCK="$LOCK_DIR/sitl-instance-${NETWORK:-0}-$INSTANCE.lock"
+OUT_LOCK=""
+OUT_ENDPOINT_LOCK=""
+if [ -n "$OUT_PORT" ]; then
+  OUT_LOCK="$(port_lock "$OUT_PORT")"
+  OUT_ENDPOINT_LOCK="$LOCK_DIR/sitl-endpoint-$OUT_PORT.lock"
+fi
 # Each port has its own default work directory, so two ports never share parameters, logs or scripts.
 if [ -z "$WORKDIR" ]; then
   WORKDIR="$HOME/sitl-run"
@@ -118,6 +135,9 @@ SRC="$(abspath "$SRC")"
 WORKDIR="$(abspath "$WORKDIR")"
 LOCK_FILE="$(abspath "$LOCK_FILE")"
 ENDPOINT_LOCK="$(abspath "$ENDPOINT_LOCK")"
+PORT_LOCK="$(abspath "$PORT_LOCK")"
+PORT_ENDPOINT_LOCK="$(abspath "$PORT_ENDPOINT_LOCK")"
+INSTANCE_LOCK="$(abspath "$INSTANCE_LOCK")"
 
 # The owner's folder (lua/landing) is never a write destination, also not through a link.
 PROTECTED=("$REPO/lua/landing")
@@ -133,6 +153,10 @@ refuse_protected() {
 refuse_protected "$WORKDIR" "the work directory"
 refuse_protected "$LOCK_FILE" "the lock file"
 refuse_protected "$ENDPOINT_LOCK" "the port reservation lock file"
+# The same for every other lock file that a start opens (they are in the lock folder).
+for lock in "$PORT_LOCK" "$PORT_ENDPOINT_LOCK" "$INSTANCE_LOCK" "$OUT_LOCK" "$OUT_ENDPOINT_LOCK"; do
+  [ -z "$lock" ] || refuse_protected "$lock" "the lock file"
+done
 [ -z "$LUA_DIR" ] || LUA_DIR="$(abspath "$LUA_DIR")"
 for i in "${!PARAM_FILES[@]}"; do PARAM_FILES[i]="$(abspath "${PARAM_FILES[i]}")"; done
 
@@ -191,28 +215,50 @@ fi
 
 # Atomic lock on fd 9. The arducopter process inherits fd 9, so the lock stays until SITL exits.
 command -v flock >/dev/null 2>&1 || die "flock not found (install util-linux)"
-mkdir -p "$(dirname "$LOCK_FILE")"
-exec 9>"$LOCK_FILE"
+mkdir -p "$(dirname "$LOCK_FILE")" "$LOCK_DIR"
+exec 9>>"$LOCK_FILE"
 flock -n 9 || die "another sitl-up already runs (lock: $LOCK_FILE)"
-# A reader that reserved the port (a sweep, a test) starts its own launcher with SITL_ENDPOINT_RESERVED=1.
-# Every other launcher stays away from a reserved port: its SITL would send into that reader.
-mkdir -p "$(dirname "$ENDPOINT_LOCK")"
-exec 8>>"$ENDPOINT_LOCK"
-if flock -n 8; then
-  [ "${SITL_ENDPOINT_RESERVED:-}" != 1 ] \
-    || die "SITL_ENDPOINT_RESERVED is set, but nobody holds the reservation of port $PORT (lock: $ENDPOINT_LOCK)"
-else
-  [ "${SITL_ENDPOINT_RESERVED:-}" = 1 ] \
-    || die "UDP port $PORT is reserved by a running sweep or test (lock: $ENDPOINT_LOCK). Use --port with a free port"
+# With a lock file of the caller, the lock of the port is held as well (fd 4, kept until SITL exits).
+if ! [ "$LOCK_FILE" -ef "$PORT_LOCK" ]; then
+  exec 4>>"$PORT_LOCK"
+  flock -n 4 || die "another sitl-up already runs on UDP port $PORT (lock: $PORT_LOCK)"
 fi
-exec 8>&-
+# A reader that reserved the port (a sweep, a test) writes a token into its lock files and starts its
+# own launcher with that token in SITL_ENDPOINT_RESERVED. Every other launcher stays away from a
+# reserved port: its SITL would send into that reader. A claim without the holder's token is refused.
+holder_started_us() {
+  local token=""
+  IFS= read -r token < "$1" 2>/dev/null || true
+  [ -n "$token" ] && [ "${SITL_ENDPOINT_RESERVED:-}" = "$token" ]
+}
+reserved=0
+endpoint_locks=("$PORT_ENDPOINT_LOCK")
+[ "$ENDPOINT_LOCK" = "$PORT_ENDPOINT_LOCK" ] || endpoint_locks+=("$ENDPOINT_LOCK")
+for lock in "${endpoint_locks[@]}"; do
+  mkdir -p "$(dirname "$lock")"
+  exec 8>>"$lock"
+  if ! flock -n 8; then
+    holder_started_us "$lock" \
+      || die "UDP port $PORT is reserved by a running sweep or test (lock: $lock). Use --port with a free port"
+    reserved=1
+  fi
+  exec 8>&-
+done
+[ -z "${SITL_ENDPOINT_RESERVED:-}" ] || [ "$reserved" -eq 1 ] \
+  || die "SITL_ENDPOINT_RESERVED is set, but nobody holds the reservation of port $PORT (lock: $PORT_ENDPOINT_LOCK)"
+# One SITL for each instance number on this network (fd 3, kept until SITL exits). A sweep or test
+# holds this lock for its whole batch: then only its own launcher may start.
+exec 3>>"$INSTANCE_LOCK"
+if ! flock -n 3; then
+  holder_started_us "$INSTANCE_LOCK" \
+    || die "SITL instance $INSTANCE already runs on this network (lock: $INSTANCE_LOCK). It has RC input on UDP $((5501 + 10 * INSTANCE)). Use --instance with a free number"
+  exec 3>&-
+fi
 # SERIAL1 sends to a second port. Hold that port like a SERIAL0 port (fd 7, kept until SITL exits).
 if [ -n "$OUT_PORT" ]; then
-  out_lock="$(port_lock "$OUT_PORT")"
-  mkdir -p "$LOCK_DIR"
-  exec 7>"$out_lock"
-  flock -n 7 || die "UDP port $OUT_PORT (--udp-out) belongs to another sitl-up (lock: $out_lock)"
-  exec 6>>"$LOCK_DIR/sitl-endpoint-$OUT_PORT.lock"
+  exec 7>>"$OUT_LOCK"
+  flock -n 7 || die "UDP port $OUT_PORT (--udp-out) belongs to another sitl-up (lock: $OUT_LOCK)"
+  exec 6>>"$OUT_ENDPOINT_LOCK"
   flock -n 6 || die "UDP port $OUT_PORT (--udp-out) is reserved by a running sweep or test"
   exec 6>&-
 fi

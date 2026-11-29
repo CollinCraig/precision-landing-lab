@@ -27,9 +27,19 @@ FAULT_STYLE = {"none": ("#257de0", "o", "no fault"), "stale_altitude": ("#f47230
                "unconfirmed": ("#8a8a8a", "X", "assigned, not confirmed injected")}
 FAULT_COLUMNS = FAULT_KINDS + ("unconfirmed",)
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+OUTPUTS = ("summary.md", "runs.csv", "touchdown-dispersion.png", "touchdown-dispersion.svg",
+           "failure-taxonomy.png", "failure-taxonomy.svg")
 CLASS_LABEL = {"landed_on_pad": "landed on pad", "landed_off_pad": "landed off pad", "failsafe": "failsafe",
                "abort": "abort", "crash": "crash", "timeout": "timeout", "not_armed": "not armed",
                "no_touchdown": "no touchdown seen", "infrastructure": "infrastructure"}
+
+
+def _dest(out, name):
+    """The path of one output file. An existing output folder can hold a link under that name: refuse
+    the file when it resolves into the owner's folder, before it is created or opened."""
+    path = Path(out) / name
+    refuse_protected(path, "the output file")
+    return path
 
 
 def _same(records, what, key):
@@ -66,7 +76,10 @@ def load_sweep(folder, allow_partial=False):
     The records must be one sweep: one record format, one suite (name, version, file hash), one pad,
     one controller arm with the same script hashes, unique run IDs and seeds. They are compared with
     the sweep's plan (sweep-plan.json) and summary (sweep-summary.json): every run that the sweep
-    reported must have its record, and no record may be outside the plan. Seeds that the sweep
+    reported must have its record, and no record may be outside the plan. The outcome counts are
+    counted again from the records, and a summary that disagrees with them (in a count, or in the
+    seed, run ID and class of one run) is refused. Format 2 records must have the arm, script
+    hashes and plan digest of the plan. Seeds that the sweep
     itself listed as not run make the output PARTIAL, and the output says so. A folder whose sweep
     died before its summary is refused unless `allow_partial` is set.
     """
@@ -123,6 +136,10 @@ def load_sweep(folder, allow_partial=False):
         raise ValueError(f"missing records: planned seeds {unexplained} have no record and the sweep did not list "
                          "them as not run" + ("" if summary else ". The sweep has no summary (it did not finish); "
                                               "use --partial to plot what exists, labelled as partial"))
+    if summary is not None:
+        _reconcile(records, summary, not_run)
+    if plan is not None and version == 2:
+        _match_plan(records, plan)
     in_suite = plan["suite"].get("seeds_in_suite") if plan else None
     registered = _registered_seed_count(suite)
     context = {"planned": len(planned), "missing": len(planned) - len(records),
@@ -130,6 +147,56 @@ def load_sweep(folder, allow_partial=False):
                "suite_registered": registered is not None,
                "evidence": _evidence(folder, records)}
     return records, context
+
+
+def _reconcile(records, summary, not_run):
+    """Raise ValueError unless the records are exactly the runs that the summary reports, with the same
+    outcomes. The outcome counts are counted again from the records: the summary is never trusted.
+
+    A seed is either a reported run or a seed that the sweep listed as not run, never both. Each
+    reported run must agree with its record in seed, run ID and outcome class together (and in
+    controller and fault where the summary has them). A record that was replaced under the same
+    seed and run ID changes the counts, and the counts then disagree with the summary.
+    """
+    reported = {run["seed"]: run for run in summary["runs"]}
+    if len(reported) != len(summary["runs"]):
+        raise ValueError("the summary reports a seed more than once")
+    both = sorted((set(reported) | {r["seed"] for r in records}) & set(not_run))
+    if both:
+        raise ValueError(f"seeds {both} are listed as not run, but they have a record or a reported run")
+    unreported = sorted(r["run_id"] for r in records if r["seed"] not in reported)
+    if unreported:
+        raise ValueError(f"records that the summary of the sweep does not report: {unreported}")
+    for record in records:
+        run = reported[record["seed"]]
+        have = {"run_id": record["run_id"], "class": record["outcome"]["class"],
+                "controller": record["controller"]["kind"], "fault": record["conditions"]["fault"]["kind"],
+                "fault_injected": (record.get("fault_exposure") or {}).get("injected")}
+        differ = sorted(key for key in ("run_id", "class") if run[key] != have[key]) \
+            + sorted(key for key in ("controller", "fault", "fault_injected") if key in run and run[key] != have[key])
+        if differ:
+            raise ValueError(f"the summary and the record of seed {record['seed']} disagree in {differ}: the summary "
+                             f"says {[run[key] for key in differ]}, the record says {[have[key] for key in differ]}")
+    counts = {cls: sum(1 for r in records if r["outcome"]["class"] == cls) for cls in CLASSES}
+    told = {cls: summary["counts"].get(cls, 0) for cls in CLASSES}
+    if told != counts or set(summary["counts"]) - set(CLASSES):
+        raise ValueError("the outcome counts of the summary disagree with the run records: the summary says "
+                         f"{ {k: v for k, v in summary['counts'].items() if v} }, the records give "
+                         f"{ {k: v for k, v in counts.items() if v} }")
+
+
+def _match_plan(records, plan):
+    """Raise ValueError unless every format 2 record has the arm, the script hashes and the plan digest
+    that the plan of the sweep wrote before the first flight."""
+    for record in records:
+        have = {"arm": record["arm"], "scripts_supplied": record["controller"]["scripts_supplied"],
+                "plan_sha256": record["suite"].get("plan_sha256")}
+        want = {"arm": plan["arm"], "scripts_supplied": plan["scripts_supplied"],
+                "plan_sha256": plan["suite"].get("plan_sha256")}
+        differ = sorted(key for key in want if want[key] != have[key])
+        if differ:
+            raise ValueError(f"record {record['run_id']} does not belong to the plan of this sweep: "
+                             f"{differ} differ from sweep-plan.json")
 
 
 def _evidence(folder, records):
@@ -293,8 +360,8 @@ def write_tables(records, stats, out):
         lines += ["", "These are format 1 records. The columns show the fault that each seed assigned. Format 1 cannot "
                   "prove that each switch-on request got its own reply, so the columns do not claim an injection."]
     lines += ["", "Every run is in `runs.csv`. Definitions: `docs/sweep.md`.", ""]
-    (out / "summary.md").write_text("\n".join(lines))
-    with (out / "runs.csv").open("w", newline="") as stream:
+    _dest(out, "summary.md").write_text("\n".join(lines))
+    with _dest(out, "runs.csv").open("w", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(["run_id", "seed", "class", "fault_assigned", "fault_injected", "fault_whole_duration",
                          "wind_speed_mps", "wind_direction_deg",
@@ -393,7 +460,7 @@ def plot_dispersion(stats, out):
         wide.text(0, reach * 0.5, "no touchdown in this sweep", ha="center", color=INK2, fontsize=10)
     _titles(fig, stats, f"Touchdown dispersion: true touchdown point of {stats['touchdowns']} of {stats['runs']} runs")
     for suffix in ("png", "svg"):
-        fig.savefig(out / f"touchdown-dispersion.{suffix}", facecolor="white")
+        fig.savefig(_dest(out, f"touchdown-dispersion.{suffix}"), facecolor="white")
     plt.close(fig)
 
 
@@ -434,7 +501,7 @@ def plot_taxonomy(stats, out):
     fig.text(0.02, 1 - 0.42 / fig.get_figheight(), f"{title}. {sub}.", fontsize=9,
              color="#b3261e" if stats["synthetic"] else INK2, va="top")
     for suffix in ("png", "svg"):
-        fig.savefig(out / f"failure-taxonomy.{suffix}", facecolor="white")
+        fig.savefig(_dest(out, f"failure-taxonomy.{suffix}"), facecolor="white")
     plt.close(fig)
 
 
@@ -448,6 +515,8 @@ def main(argv=None):
     out = Path(args.out) if args.out else Path(args.folder) / "plots"
     try:
         refuse_protected(out, "the output folder")
+        for name in OUTPUTS:  # every file, before the first one is written
+            _dest(out, name)
         records, context = load_sweep(args.folder, allow_partial=args.partial)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(2, f"sweep_plot: {exc}\n")

@@ -64,10 +64,13 @@ With `--lua`, the two `SCR_USER` values also give the script the true pad offset
 Two programs that listen on one UDP port take each other's telemetry, and the second one can command the first one's simulator. So the sweep takes three steps before it reads anything (`lab/endpoint.py`):
 
 1. It takes the reservation lock of the port (`sitl-endpoint-PORT.lock` in `$XDG_RUNTIME_DIR`). A second sweep or test on that port stops at once, with exit status 2. It makes no folder and opens no socket.
-2. It checks the launcher lock of the port. A simulator that already runs on the port keeps the sweep out, also when it is silent.
-3. It binds the port without `SO_REUSEADDR`. The bind fails when any other socket has the port, and no later socket can share it.
+2. It checks the launcher lock of the port. A simulator that already runs on the port keeps the sweep out, also when it is silent. The launcher always holds that lock, also when you start it with a lock file of its own (`SITL_LOCK_FILE`).
+3. It takes the lock of SITL instance 0 on its network (`sitl-instance-NETWORK-0.lock`). Every sweep starts instance 0, and the instance number fixes the RC input port (UDP 5501). So a second sweep on the same network stops here, with exit status 2, also when it uses another `--port`.
+4. It binds the port without `SO_REUSEADDR`. The bind fails when any other socket has the port, and no later socket can share it.
 
-While the reservation is held, the SITL launcher refuses to start on that port for anyone but the holder (`docs/sitl-up.md`). The reservation lasts for the whole sweep.
+While the reservation is held, the SITL launcher refuses to start on that port or with that instance number for anyone but the holder (`docs/sitl-up.md`). The holder writes a random token into its lock files and gives it to its own launcher; a launcher without that token stays out. The reservation lasts for the whole sweep.
+
+To run two sweeps at the same time, give each one its own network namespace. The instance lock is for each network, so the two sweeps do not stop each other there. The port locks are for the whole computer, so the two sweeps still need two ports.
 
 Locks work only between programs that use the same lock folder. On a shared computer, also give each sweep its own network: run it in a private network namespace, or use a port that you know is free. Never share 127.0.0.1:14550 with another job.
 
@@ -124,11 +127,12 @@ The sweep folder holds `sweep-plan.json` (written first), `sweep-summary.json` (
 | `sitl/` | The SITL work directory with the full dataflash log (`sitl/logs/*.BIN`, about 5 MB for each run). |
 | `aux.tlog` | Diagnostic MAVLink messages, as in other runs. |
 
-`sweep-run.json` fields: `run_id`, `seed`, `suite` (name, version, file hash, plan digest, registered or not), `arm` (`baseline` or `scripts`), `controller` (below), `evidence` (`equipment-check`, or the container image that the caller named), `conditions`, `boot_params`, `pad`, `outcome` (`class`, `detail`, `observed`), `fault_exposure`, `touchdown` (true north, east and radial error in metres, the estimate's radial error, the touchdown speed, all unrounded), `final`, `timeline_sim_s`, `max_height_m`, `fault_actions`, `events`, `modes`, `statustext`, `speedup`, `wall_s`, `schema1_success`, `cleanup_error`, `port_busy` and `teardown` (the supervisor's exit status).
+`sweep-run.json` fields: `run_id`, `seed`, `suite` (name, version, file hash, plan digest, registered or not), `arm` (`baseline` or `scripts`), `controller` (below), `evidence` (`equipment-check`, or the container image that the caller named), `conditions`, `boot_params`, `pad`, `outcome` (`class`, `detail`, `observed`), `fault_exposure`, `fault_in_flight_s`, `touchdown` (true north, east and radial error in metres, the estimate's radial error, the touchdown speed, all unrounded), `final`, `timeline_sim_s`, `max_height_m`, `fault_actions`, `events`, `modes`, `statustext`, `speedup`, `wall_s`, `schema1_success`, `cleanup_error`, `port_busy` and `teardown` (the supervisor's exit status).
 
 - `controller.kind` is `lua` only when a supplied script took control in that run. Otherwise it is `baseline`, also when scripts were loaded. `controller.scripts_supplied` lists the copied script files with their SHA-256, and `controller.takeover` holds the evidence.
 - `fault_actions` has one entry for each parameter request, with its phase (`on` or `off`), the requested value, and whether its own reply arrived. One reply confirms one request, and only a reply with the requested value. A reply to the switch-off request never confirms the switch-on.
-- `fault_exposure` sums that up: `injected` is `confirmed`, `unconfirmed` (a request got no reply) or `not_sent` (the flight ended before the fault time). `complete` is true only when the switch-off was confirmed too.
+- `fault_exposure` sums that up: `injected` is `confirmed`, `unconfirmed` (a request got no reply), `not_sent` (the flight ended before the fault time) or `after_flight` (the switch-on was sent or confirmed at or after the end of the flight). The flight ends at the touchdown, or at the disarm when no touchdown was seen. The sweep sends no switch-on after that. `complete` is true only when the switch-off was confirmed too and was sent before the flight ended.
+- `fault_in_flight_s` is the measured time that the vehicle flew with the confirmed fault: from the last switch-on reply to the first switch-off reply or the end of the flight, whichever came first. It is `null` when no fault was confirmed in flight. The confirmations in `fault_exposure` do not show this time.
 
 Format 1 records (the sweeps of 2026-11-29 before this change) have no `fault_exposure` and no takeover evidence. The plotter still reads them and says what they cannot show.
 
@@ -169,7 +173,11 @@ The touchdown is the first truth sample below 0.10 m after the vehicle was airbo
 - a run that the sweep reported has no record (a deleted failed run would raise the rate);
 - two records have the same seed, a record is not in its own run folder, or a record is outside the plan;
 - the records differ in suite (name, version or file hash), pad, supplied scripts or record format;
-- the folder has no plan and no summary.
+- the summary disagrees with the records. The plotter counts the outcome classes again from the records and compares them with the counts of the summary. It also compares the seed, the run ID and the class of every reported run with its record. A record that was replaced under the same seed and run ID does not pass;
+- a seed is both a reported run (or a record) and a seed that the sweep listed as not run, or a record is not in the summary;
+- a format 2 record has another arm, other script hashes or another plan digest than `sweep-plan.json`;
+- the folder has no plan and no summary;
+- an output file would go into `lua/landing/` (the output folder, or one file name in it that is a link).
 
 Seeds that the sweep itself listed as not run make the output "PARTIAL: n of m planned runs have a record". A sweep that died before its summary plots only with `--partial`, with the same label. A development subset is labelled with its share of the suite.
 
@@ -200,7 +208,7 @@ These are format 1 records, so the plotter shows their faults as "assigned", not
 
 `python3 -m lab.sweep --lua lua/landing` copies your scripts once into `lua-snapshot/` in the sweep folder, records the SHA-256 of each copy, and loads the copies into every run. An edit to your script during a sweep therefore does not change that sweep, and the simulator has no path back to your files. The sweep refuses an empty folder; it never falls back to the baseline silently.
 
-**A loaded script is not yet a controller result.** A run is recorded as `lua` only when your script took control: the vehicle was in GUIDED mode while armed and airborne. The sweep itself never asks for GUIDED, and ArduPilot's failsafes do not select it, so that mode shows that a script acted. A script that only prints, that fails to load (`Lua:` errors are in `controller.lua_errors`) or that stops before it takes over leaves the run a `baseline` run, and every table and plot says so. This takeover rule is a proposal (D-052): if your design takes control in another way, say so and the rule changes.
+**A loaded script is not yet a controller result.** A run is recorded as `lua` only when your script took control: the vehicle was in GUIDED mode while armed and airborne, that is after the takeoff and before the touchdown. GUIDED on the ground after the landing does not count. The sweep itself never asks for GUIDED, and ArduPilot's failsafes do not select it, so that mode shows that a script acted. A script that only prints, that fails to load (`Lua:` errors are in `controller.lua_errors`) or that stops before it takes over leaves the run a `baseline` run, and every table and plot says so. This takeover rule is a proposal (D-052): if your design takes control in another way, say so and the rule changes.
 
 - The mission is the same as the baseline's, including ArduPilot's LAND as its last item. When and how your script takes over is your design.
 - `SCR_USER1` and `SCR_USER2` hold the pad centre's distance north and east of home in metres (20 and 10 in this suite).
@@ -214,6 +222,6 @@ These conventions are proposals (D-050, D-052). `lua/landing/README.md` and `doc
 - Runs are not bit-exact. Faults are switched over MAVLink, so their timing moves by a few hundredths of a simulated second between repeats of the same seed. The conditions are exact; the trajectory is close.
 - The wind model, the sensor faults and the vehicle are ArduPilot's SITL models. Nothing here says how a real aircraft behaves.
 - The baseline lands under ArduPilot's own position controller with a noise-free simulated GPS, so its touchdown error is small whenever the GPS works. That is a property of the baseline, not a target the platform sets.
-- One simulator at a time for each port. Two sweeps on one computer need two ports, and each should have its own network namespace: the simulator's other ports (for example RC input on UDP 5501) are still shared. The launcher option `--instance N` moves them (`docs/sitl-up.md`), but the sweep does not use it yet.
+- One simulator at a time for each port, and one sweep at a time for each network. Two sweeps on one computer need two ports and two network namespaces: the simulator's other ports (for example RC input on UDP 5501) belong to the instance number, and every sweep uses instance 0. A second sweep on the same network is refused (see "The port"). The launcher option `--instance N` moves those ports (`docs/sitl-up.md`), but the sweep does not use it yet.
 - The copies in `lua-snapshot/` are read-only. To delete an old sweep folder, first run `chmod -R u+w` on it.
 - A full sweep keeps about 500 MB of dataflash logs. Move old sweep folders away when they are no longer needed.

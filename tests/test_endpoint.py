@@ -69,11 +69,57 @@ class ReservationTests(unittest.TestCase):
         first = endpoint.Reservation(self.port)
         with self.assertRaisesRegex(RunFailure, "reserved by another sweep or test"):
             endpoint.Reservation(self.port)
-        other = endpoint.Reservation(private_port())  # another port is free
+        other = endpoint.Reservation(private_port(), instance=1)  # another port and another SITL instance are free
         other.release()
         first.release()
         with endpoint.Reservation(self.port) as again:
-            self.assertEqual(again.child_env()["SITL_ENDPOINT_RESERVED"], "1")
+            # The launcher of the holder gets the token that is in the lock files, not a bare flag.
+            self.assertEqual(len(again.token), 32)
+            self.assertEqual(again.child_env()["SITL_ENDPOINT_RESERVED"], again.token)
+            for path in (endpoint.reservation_lock_path(self.port), endpoint.instance_lock_path(0)):
+                self.assertEqual(path.read_text(), again.token + "\n")
+        self.assertEqual(endpoint.reservation_lock_path(self.port).read_text(), "", "a released lock names nobody")
+
+    def test_two_readers_on_two_ports_never_share_a_sitl_instance(self):
+        """B2, round 2: another MAVLink port does not move RC input (UDP 5501). Both would start instance 0."""
+        with endpoint.Reservation(self.port):
+            with self.assertRaisesRegex(RunFailure, "SITL instance 0 already runs.*UDP 5501"):
+                endpoint.Reservation(private_port())
+        self.assertEqual(endpoint.instance_lock_path(0).name, f"sitl-instance-{endpoint.network_id()}-0.lock")
+        self.assertRegex(endpoint.network_id(), r"^\d+$")
+        endpoint.Reservation(private_port()).release()  # free again after the release
+
+    def test_a_readers_own_lock_file_never_replaces_the_lock_of_the_port(self):
+        """B1, round 2: SITL_LOCK_FILE is an extra lock. A launcher that holds the lock of the port is
+        still seen by a reader that has its own lock file, and the other way round."""
+        launcher = self.hold(endpoint.launcher_lock_path(self.port))
+        own = self.runtime / "own" / "my-sitl.lock"
+        with mock.patch.dict(os.environ, SITL_LOCK_FILE=str(own), SITL_ENDPOINT_LOCK_FILE=str(own) + ".endpoint"):
+            self.assertEqual(endpoint.launcher_lock_paths(self.port), [endpoint.launcher_lock_path(self.port), own])
+            with self.assertRaisesRegex(RunFailure, "a SITL launcher already owns UDP port"):
+                endpoint.Reservation(self.port)
+            launcher.terminate()
+            launcher.wait()
+            held = endpoint.Reservation(self.port)  # it holds the reservation of the port and its own
+        with self.assertRaisesRegex(RunFailure, "reserved by another sweep or test"):
+            endpoint.Reservation(self.port, instance=1)  # a reader with the default settings
+        held.release()
+
+    def test_a_lock_file_never_goes_into_the_owners_folder(self):
+        """S5, round 2, with a temporary stand-in for lua/landing: not directly and not through a link."""
+        from lab import sweep
+        owner = self.runtime.parent / "owner"
+        owner.mkdir()
+        (self.runtime.parent / "alias").symlink_to(owner)
+        cases = ({"XDG_RUNTIME_DIR": str(owner)}, {"XDG_RUNTIME_DIR": str(self.runtime.parent / "alias" / "run")},
+                 {"SITL_ENDPOINT_LOCK_FILE": str(owner / "e.lock")}, {"SITL_LOCK_FILE": str(owner / "l.lock")})
+        with mock.patch.object(sweep, "PROTECTED", [owner]):
+            for env in cases:
+                with mock.patch.dict(os.environ, env):
+                    with self.assertRaisesRegex(RunFailure, "the owner's", msg=env):
+                        endpoint.Reservation(self.port)
+        self.assertEqual(list(owner.iterdir()), [], "nothing was created in the owner's folder")
+        endpoint.Reservation(self.port).release()  # the refused attempts left nothing held
 
     def test_simultaneous_entrants_get_one_winner(self):
         go = time.time() + 1.0
@@ -82,11 +128,9 @@ class ReservationTests(unittest.TestCase):
         results = [process.communicate(timeout=30)[0].split()[0] for process in entrants]
         self.assertEqual(sorted(results), ["lost:"] * 5 + ["won"], results)
 
-    def test_a_quiet_launcher_that_owns_the_port_keeps_a_reader_out(self):
-        """A SITL that started by hand holds the launcher lock. It may send nothing yet: silence proves nothing."""
-        path = endpoint.launcher_lock_path(self.port)
-        path.parent.mkdir(parents=True)
-        # A fake launcher process: one process that holds the lock on fd 9, as sitl-up and its SITL do.
+    def hold(self, path):
+        """A fake launcher process: one process that holds the lock on fd 9, as sitl-up and its SITL do."""
+        path.parent.mkdir(parents=True, exist_ok=True)
         launcher = subprocess.Popen(["sh", "-c", 'exec 9>"$0"; flock -n 9 || exit 1; exec sleep 30', str(path)])
         self.addCleanup(launcher.wait)
         self.addCleanup(launcher.terminate)
@@ -100,6 +144,11 @@ class ReservationTests(unittest.TestCase):
             finally:
                 os.close(fd)
             time.sleep(0.05)
+        return launcher
+
+    def test_a_quiet_launcher_that_owns_the_port_keeps_a_reader_out(self):
+        """A SITL that started by hand holds the launcher lock. It may send nothing yet: silence proves nothing."""
+        launcher = self.hold(endpoint.launcher_lock_path(self.port))
         with self.assertRaisesRegex(RunFailure, "a SITL launcher already owns UDP port"):
             endpoint.Reservation(self.port)
         launcher.terminate()

@@ -27,8 +27,10 @@ CMD_SET_MODE, CMD_ARM, CMD_INTERVAL, CMD_MISSION_START = 176, 400, 511, 300
 NAV_WAYPOINT, NAV_LOITER_TIME, NAV_LAND, NAV_TAKEOFF = 16, 19, 21, 22
 ABORT_MARK = "PLL-ABORT"  # a controller declares an abort with a STATUSTEXT that starts with this
 # Takeover evidence (B5): the sweep driver never asks for GUIDED, and ArduPilot's failsafes do not
-# select it. So GUIDED while armed and airborne shows that a loaded script took control.
-TAKEOVER_RULE = "mode GUIDED (4) while armed and airborne; the sweep driver never requests GUIDED"
+# select it. So GUIDED while armed and airborne shows that a loaded script took control. The
+# airborne interval ends at the touchdown: GUIDED on the ground after the landing is no evidence.
+TAKEOVER_RULE = ("mode GUIDED (4) while armed and airborne, before the touchdown; "
+                 "the sweep driver never requests GUIDED")
 
 
 # How ArduPilot Copter starts its failsafe messages. Free text with the word elsewhere does not count.
@@ -56,28 +58,62 @@ def text_event(text):
     return None
 
 
-def exposure(fault, actions):
+def flight_end(obs):
+    """The simulation time at which the flight of an observation ended: the touchdown, or the disarm
+    when no touchdown was seen. None while the vehicle still flies (or never flew)."""
+    return obs["touchdown_s"] if obs["touchdown_s"] is not None else obs["disarmed_s"]
+
+
+def exposure(fault, actions, flight_end_s=None):
     """Say what the recorded parameter changes prove about the assigned fault of one run.
 
     `injected` is "confirmed" only when every switch-on request was sent and each one got its own
     PARAM_VALUE reply with the switch-on value. A reply to the switch-off request never counts for
-    it. `complete` is true only when the fault was also switched off and that was confirmed, so the
-    vehicle met the whole registered duration.
+    it. With `flight_end_s` (see flight_end), a switch-on that was sent or confirmed at or after the
+    end of the flight is "after_flight": the vehicle never flew with that fault. `complete` is true
+    only when the fault was also switched off and that was confirmed, and the switch-off was sent
+    before the flight ended, so the vehicle met the whole registered duration in flight.
+    The measured time is separate: see in_flight_s().
     """
     kind = fault["kind"]
     if kind == "none":
         return {"assigned": "none", "injected": "none", "cleared": "none", "complete": True}
     expected = dict(zip(("on", "off"), map(len, fault_actions(fault, 0.0))))
 
+    def late(action):
+        times = [t for t in (action["t_sim_s"], action.get("confirmed_t_sim_s")) if t is not None]
+        return flight_end_s is not None and (not times or max(times) >= flight_end_s)
+
     def state(phase):
         chosen = [a for a in actions if a["phase"] == phase]
         if not chosen:
             return "not_sent"
+        if phase == "on" and any(late(a) for a in chosen):
+            return "after_flight"
         return "confirmed" if len(chosen) == expected[phase] and all(a["confirmed"] for a in chosen) else "unconfirmed"
 
     injected, cleared = state("on"), state("off")
+    in_time = flight_end_s is None or all(a["t_sim_s"] is not None and a["t_sim_s"] <= flight_end_s
+                                          for a in actions if a["phase"] == "off")
     return {"assigned": kind, "injected": injected, "cleared": cleared,
-            "complete": injected == "confirmed" and cleared == "confirmed"}
+            "complete": injected == "confirmed" and cleared == "confirmed" and in_time}
+
+
+def in_flight_s(fault, actions, flight_end_s):
+    """The measured simulation time for which the vehicle flew with the confirmed fault, in seconds.
+
+    It runs from the last switch-on confirmation to the first switch-off confirmation or the end of
+    the flight, whichever came first. None when the fault was not confirmed in flight or no end is
+    known. The switch confirmations themselves are in exposure(): two confirmed values do not show
+    how long the fault lasted in flight.
+    """
+    if fault["kind"] == "none" or exposure(fault, actions, flight_end_s)["injected"] != "confirmed":
+        return None
+    start = max(a["confirmed_t_sim_s"] for a in actions if a["phase"] == "on")
+    ends = [a["confirmed_t_sim_s"] for a in actions if a["phase"] == "off" and a["confirmed"]]
+    if flight_end_s is not None:
+        ends.append(flight_end_s)
+    return max(0.0, min(ends) - start) if ends else None
 
 
 def offset_m(lat, lon, ref_lat, ref_lon):
@@ -194,7 +230,9 @@ class Flight:
                 o["disarmed_s"] = self.sim_t
                 self.evidence.event("disarmed", "autopilot")
             self.armed = armed
-            if armed and self.mode == GUIDED and o["airborne_s"] is not None and o["takeover"] is None:
+            # Airborne means after the takeoff and before the touchdown, not "has been airborne".
+            if armed and self.mode == GUIDED and o["airborne_s"] is not None and o["touchdown_s"] is None \
+                    and o["takeover"] is None:
                 o["takeover"] = {"t_sim_s": self.sim_t, "mode": GUIDED}
         elif kind == "SYS_STATUS":
             self.prearm_ok = bool(msg.onboard_control_sensors_health & PREARM_OK)
@@ -232,6 +270,8 @@ class Flight:
             if self.armed and h > 1.0:
                 o["airborne_s"] = self.sim_t
                 self.evidence.event("airborne", "truth")
+                if self.mode == GUIDED and o["takeover"] is None:  # GUIDED since before this crossing
+                    o["takeover"] = {"t_sim_s": self.sim_t, "mode": GUIDED}
             return
         if o["descent_s"] is None and o["max_height_m"] - h > 1.0 \
                 and o["max_height_m"] >= 0.8 * self.mission["takeoff_alt_m"]:
@@ -380,8 +420,11 @@ class Flight:
 
         def finished():
             o = self.obs
+            # The fault belongs to the flight. After the touchdown or the disarm it is never switched
+            # on: a late switch-on would be recorded as an injection that the vehicle never flew with.
+            flying = self.armed and o["touchdown_s"] is None
             if on and o["descent_s"] is not None:
-                if state["on"] is None and self.sim_t >= o["descent_s"] + fault["start_after_descent_s"]:
+                if state["on"] is None and flying and self.sim_t >= o["descent_s"] + fault["start_after_descent_s"]:
                     state["on"] = self.sim_t
                     self.evidence.event(f"fault_on:{fault['kind']}", "runner")
                     for name, value in on:

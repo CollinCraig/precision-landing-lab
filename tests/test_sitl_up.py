@@ -11,6 +11,10 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
+
+from lab import endpoint as lab_endpoint
+from lab.link import RunFailure
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "sitl-up"
@@ -189,18 +193,19 @@ class SitlUpTests(unittest.TestCase):
         self.assertIn("another sitl-up already runs", same.stderr)
         self.install_fake("exit 0\n")  # the first process keeps its open binary; new starts use this one
         # B2: another port, but the same work directory as the running start: refused.
-        shared = subprocess.run([str(SCRIPT), "--port", "14721"], env=dict(env, SITL_BIN_SHA256=self.sha),
+        second = [str(SCRIPT), "--port", "14721", "--instance", "1"]  # a second SITL has its own instance number
+        shared = subprocess.run(second, env=dict(env, SITL_BIN_SHA256=self.sha),
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(shared.returncode, 2)
         self.assertIn("already uses the work directory", shared.stderr)
         # The same directory under another name (a link) meets the same lock.
         alias = Path(self.tmp.name) / "alias-of-work"
         alias.symlink_to(self.workdir)
-        linked = subprocess.run([str(SCRIPT), "--port", "14721", "--workdir", str(alias)],
+        linked = subprocess.run(second + ["--workdir", str(alias)],
                                 env=dict(env, SITL_BIN_SHA256=self.sha), capture_output=True, text=True, timeout=30)
         self.assertEqual(linked.returncode, 2)
         self.assertIn("already uses the work directory", linked.stderr)
-        other = subprocess.run([str(SCRIPT), "--port", "14721", "--workdir", str(Path(self.tmp.name) / "work-2")],
+        other = subprocess.run(second + ["--workdir", str(Path(self.tmp.name) / "work-2")],
                                env=dict(env, SITL_BIN_SHA256=self.sha), capture_output=True, text=True, timeout=30)
         self.assertEqual(other.returncode, 0, other.stderr)
 
@@ -228,14 +233,122 @@ class SitlUpTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("nobody holds the reservation", r.stderr)
         self.rec.unlink()
-        self.hold(endpoint)
+        holder = self.hold(endpoint)
         r = self.run_script()
         self.assertEqual(r.returncode, 2)
         self.assertIn("reserved by a running sweep or test", r.stderr)
+        # Round 2: the flag alone proves only that somebody holds the reservation. It admits nobody.
+        r = self.run_script(SITL_ENDPOINT_RESERVED="1")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("reserved by a running sweep or test", r.stderr)
         self.assertFalse(self.rec.exists(), "SITL did not start")
-        r = self.run_script(SITL_ENDPOINT_RESERVED="1")  # the holder's own launcher
+        holder.terminate()
+        holder.wait()
+        # A real reservation: only the launcher that carries the holder's token starts.
+        with self.reader_environment():
+            reservation = lab_endpoint.Reservation(14550)
+            self.addCleanup(reservation.release)
+            token = reservation.child_env()["SITL_ENDPOINT_RESERVED"]
+        for claim in (None, "1", "0" * 32):
+            r = self.run_script(SITL_ENDPOINT_RESERVED=claim)
+            self.assertEqual(r.returncode, 2, claim)
+            self.assertIn("reserved by a running sweep or test", r.stderr)
+        self.assertFalse(self.rec.exists(), "SITL did not start")
+        r = self.run_script(SITL_ENDPOINT_RESERVED=token)  # the holder's own launcher
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(self.rec.exists())
+        reservation.release()
+        r = self.run_script(SITL_ENDPOINT_RESERVED=token)  # the token of a reservation that ended
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("nobody holds the reservation", r.stderr)
+
+    def reader_environment(self):
+        """The environment of a sweep or test with the default settings: the lock folder of these tests,
+        no lock file of its own."""
+        clean = {k: v for k, v in os.environ.items() if k not in ("SITL_LOCK_FILE", "SITL_ENDPOINT_LOCK_FILE")}
+        return mock.patch.dict(os.environ, dict(clean, XDG_RUNTIME_DIR=str(Path(self.tmp.name) / "runtime")), clear=True)
+
+    def start_held(self, *args, **env):
+        """Start a launcher whose fake SITL stays alive until the test releases it. Return when SITL runs."""
+        if not hasattr(self, "started"):
+            self.hold_fake()
+        process = subprocess.Popen([str(SCRIPT), *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   env=self.env(STARTED=str(self.started), RELEASE=str(self.release), **env))
+        self.addCleanup(process.wait)
+        self.addCleanup(self.release.write_text, "go")
+        before = len(self.started.read_text().split()) if self.started.exists() else 0
+        deadline = time.time() + 10
+        while time.time() < deadline and process.poll() is None and not (
+                self.started.exists() and len(self.started.read_text().split()) > before):
+            time.sleep(0.02)
+        self.assertIsNone(process.poll(), "the fake SITL did not start")
+        return process
+
+    def test_a_launcher_with_its_own_lock_file_still_owns_the_port(self):
+        """B1, round 2: a hand start with SITL_LOCK_FILE (as other jobs use it) is quiet at first. A reader
+        with the default settings must still find it, in either start order, and so must a second launcher."""
+        own = Path(self.tmp.name) / "lock" / "my-own.lock"
+        self.start_held("--port", "14733", SITL_LOCK_FILE=str(own))
+        with self.reader_environment():
+            with self.assertRaisesRegex(RunFailure, "a SITL launcher already owns UDP port 14733"):
+                lab_endpoint.Reservation(14733)
+            self.assertEqual(lab_endpoint.launcher_lock_path(14733), Path(self.tmp.name) / "runtime" / "sitl-up-14733.lock")
+        # A second launcher with the default lock, or with another lock file of its own, stays out too.
+        for lock in (None, str(Path(self.tmp.name) / "lock" / "another.lock")):
+            r = self.run_script("--port", "14733", "--instance", "1", "--workdir", str(Path(self.tmp.name) / "work-b"),
+                                SITL_LOCK_FILE=lock)
+            self.assertEqual(r.returncode, 2, lock)
+            self.assertIn("another sitl-up already runs", r.stderr)
+        # The --udp-out port of a third launcher meets the same lock of the port.
+        r = self.run_script("--port", "14734", "--instance", "2", "--udp-out", "127.0.0.1:14733",
+                            "--workdir", str(Path(self.tmp.name) / "work-c"))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("belongs to another sitl-up", r.stderr)
+
+    def test_two_simulators_on_two_ports_never_share_an_instance(self):
+        """B2, round 2: the instance number fixes RC input (UDP 5501 + 10 * N), whatever the MAVLink port is.
+        One network holds one SITL for each instance number, also when a sweep reserved it."""
+        self.start_held("--port", "14720")
+        self.record_fake()  # the held process keeps running its loop; new starts use this fake
+        work = ["--workdir", str(Path(self.tmp.name) / "work-2")]
+        r = self.run_script("--port", "14721", *work, SITL_LOCK_FILE=None)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("SITL instance 0 already runs on this network", r.stderr)
+        self.assertIn("UDP 5501", r.stderr)
+        self.assertFalse(self.rec.exists(), "the second SITL did not start")
+        self.assertFalse((Path(self.tmp.name) / "work-2").exists())
+        r = self.run_script("--port", "14721", "--instance", "1", *work, SITL_LOCK_FILE=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--instance", self.rec.read_text().split())
+        self.rec.unlink()
+        # A sweep on a third port holds instance 3 for its whole batch: an outside launcher on any port stays out.
+        with self.reader_environment():
+            reservation = lab_endpoint.Reservation(14722, instance=3)
+            self.addCleanup(reservation.release)
+        r = self.run_script("--port", "14723", "--instance", "3", *work, SITL_LOCK_FILE=None)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("SITL instance 3 already runs on this network", r.stderr)
+        self.assertFalse(self.rec.exists())
+        r = self.run_script("--port", "14722", "--instance", "3", *work, SITL_LOCK_FILE=None,
+                            SITL_ENDPOINT_RESERVED=reservation.child_env()["SITL_ENDPOINT_RESERVED"])
+        self.assertEqual(r.returncode, 0, r.stderr)  # the launcher that the holder started
+
+    def test_no_lock_file_goes_into_the_owners_folder(self):
+        """S5, round 2: the lock folder itself can point into the owner's folder (a temporary stand-in). The
+        locks of the port, of the instance and of the --udp-out port are refused like the caller's own."""
+        self.record_fake()
+        owner = Path(self.tmp.name) / "owner"
+        owner.mkdir()
+        (Path(self.tmp.name) / "alias").symlink_to(owner)
+        for runtime in (owner, Path(self.tmp.name) / "alias" / "run"):
+            for arguments in ([], ["--udp-out", "127.0.0.1:14731"]):
+                for mode in ([], ["--print"]):
+                    r = self.run_script(*mode, *arguments, SITL_EXTRA_PROTECTED_DIR=str(owner),
+                                        XDG_RUNTIME_DIR=str(runtime))
+                    self.assertEqual(r.returncode, 2, (runtime, arguments, mode))
+                    self.assertIn("the owner's", r.stderr)
+        self.assertEqual(list(owner.iterdir()), [], "nothing was created in the owner's folder")
+        self.assertFalse(self.rec.exists())
 
     def test_the_second_output_port_is_locked_like_a_first_port(self):
         """B2: SERIAL1 of one SITL never sends to the port of another SITL or of a sweep."""

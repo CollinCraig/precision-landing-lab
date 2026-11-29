@@ -54,11 +54,13 @@ def write_sweep(folder, records, not_run=(), plan=True, summary=True):
     if plan:
         (folder / "sweep-plan.json").write_text(json.dumps(
             {"format": "pll-sweep-plan", "format_version": 1, "synthetic": True, "suite": dict(SUITE, seeds_in_suite=len(seeds)),
+             "arm": records[0].get("arm", "baseline"), "scripts_supplied": records[0]["controller"].get("scripts_supplied"),
              "selection": {"kind": "full", "how": "synthetic", "seeds": seeds, "excluded_seeds": []}}))
     if summary:
         (folder / "sweep-summary.json").write_text(json.dumps(
             {"format": "pll-sweep-summary", "format_version": 2, "synthetic": True, "suite": dict(SUITE),
              "not_run_seeds": list(not_run),
+             "counts": {cls: sum(1 for r in records if r["outcome"]["class"] == cls) for cls in CLASSES},
              "runs": [{"run_id": r["run_id"], "seed": r["seed"], "class": r["outcome"]["class"]} for r in records]}))
     return records
 
@@ -207,6 +209,65 @@ class StatisticsTests(unittest.TestCase):
         write_sweep(bare, self.records, plan=False, summary=False)
         self.refused(bare, "no sweep-plan.json and no sweep-summary.json")
 
+    def edit(self, folder, name, change):
+        """Change one JSON file of a made-up sweep in place."""
+        path = Path(folder) / name
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data))
+
+    def copy_of_the_sweep(self, name):
+        return write_sweep(self.tmp / name, self.records) and self.tmp / name
+
+    def test_a_replaced_record_never_passes_beside_an_unchanged_summary(self):
+        """B6, round 2: the same seed and the same run ID with another outcome. The plotter counts the
+        outcomes again from the records and refuses a summary that says something else."""
+        self.assertEqual(self.stats()["totals"]["landed_on_pad"], 5)  # the untouched sweep is accepted
+        replaced = self.copy_of_the_sweep("replaced")
+        self.assertEqual(self.records[5]["outcome"]["class"], "landed_off_pad")
+        self.edit(replaced, "SYNTHETIC-005/sweep-run.json",
+                  lambda record: record["outcome"].update({"class": "landed_on_pad"}))
+        self.refused(replaced, "the summary and the record of seed 5 disagree in \\['class'\\]")
+        # The summary row was changed too, but the counts were not: the records give other counts.
+        self.edit(replaced, "sweep-summary.json", lambda summary: summary["runs"][5].update({"class": "landed_on_pad"}))
+        self.refused(replaced, "outcome counts of the summary disagree with the run records")
+        # Only the counts of the summary were changed.
+        counts = self.copy_of_the_sweep("counts")
+        self.edit(counts, "sweep-summary.json", lambda summary: summary["counts"].update(landed_on_pad=6, landed_off_pad=2))
+        self.refused(counts, "outcome counts of the summary disagree with the run records")
+        # The summary reports another run under the same seed.
+        other_id = self.copy_of_the_sweep("other-id")
+        self.edit(other_id, "sweep-summary.json", lambda summary: summary["runs"][0].update(run_id="SYNTHETIC-000-rerun"))
+        self.refused(other_id, "the summary and the record of seed 0 disagree in \\['run_id'\\]")
+
+    def test_a_record_for_a_seed_that_was_not_run_is_refused(self):
+        """B6, round 2: a seed is a reported run or a seed that was not run, never both."""
+        folder = self.tmp / "not-run"
+        write_sweep(folder, self.records[:9], not_run=[9])
+        self.assertEqual(self.stats(folder)["missing"], 1)
+        (folder / "SYNTHETIC-009").mkdir()
+        (folder / "SYNTHETIC-009" / "sweep-run.json").write_text(json.dumps(self.records[9]))
+        self.refused(folder, "seeds \\[9\\] are listed as not run")
+        both = self.copy_of_the_sweep("both")
+        self.edit(both, "sweep-summary.json", lambda summary: summary.update(not_run_seeds=[9]))
+        self.refused(both, "seeds \\[9\\] are listed as not run")
+
+    def test_records_must_have_the_arm_and_the_script_hashes_of_the_plan(self):
+        """B6, round 2: the plan was written before the first flight. A record of another arm, of other
+        script bytes or of another seed-to-condition mapping is not a record of this sweep."""
+        arm = self.copy_of_the_sweep("arm")
+        self.edit(arm, "sweep-plan.json", lambda plan: plan.update(arm="scripts", scripts_supplied=SCRIPTS))
+        self.refused(arm, "does not belong to the plan of this sweep: \\['arm', 'scripts_supplied'\\]")
+        hashes = self.tmp / "hashes"
+        write_sweep(hashes, [synthetic_record(i, 0.1, 0.0, scripts=SCRIPTS) for i in range(3)])
+        sweep_plot.load_sweep(hashes)
+        self.edit(hashes, "sweep-plan.json",
+                  lambda plan: plan.update(scripts_supplied=[{"name": "synthetic.lua", "sha256": "2" * 64}]))
+        self.refused(hashes, "does not belong to the plan of this sweep: \\['scripts_supplied'\\]")
+        digest = self.copy_of_the_sweep("digest")
+        self.edit(digest, "sweep-plan.json", lambda plan: plan["suite"].update(plan_sha256="3" * 64))
+        self.refused(digest, "does not belong to the plan of this sweep: \\['plan_sha256'\\]")
+
     def test_a_partial_dataset_is_labelled(self):
         """B6: seeds that the sweep itself listed as not run are shown as missing, never hidden."""
         folder = self.tmp / "partial"
@@ -313,6 +374,28 @@ class StatisticsTests(unittest.TestCase):
                 sweep_plot.main([str(self.folder), "--out", str(owner / "plots")])
         self.assertEqual(stop.exception.code, 2)
         self.assertEqual(list(owner.iterdir()), [])
+
+    def test_no_single_output_file_resolves_into_the_owners_folder(self):
+        """S5, round 2: the output folder exists and is fine, but one file name in it is a link into the
+        owner's folder (a temporary stand-in). Nothing is written, also not the files before it."""
+        owner = self.tmp / "owner"
+        owner.mkdir()
+        out = self.folder / "plots"
+        out.mkdir()
+        with mock.patch.object(sweep, "PROTECTED", [owner]):
+            for name in ("summary.md", "runs.csv", "failure-taxonomy.svg"):
+                (out / name).symlink_to(owner / name)
+                with self.assertRaises(SystemExit) as stop, mock.patch.object(sys, "stderr"):
+                    sweep_plot.main([str(self.folder)])
+                self.assertEqual(stop.exception.code, 2, name)
+                self.assertEqual([p.name for p in out.iterdir()], [name], "no other output was written first")
+                (out / name).unlink()
+            # The library entry checks each file as well.
+            (out / "runs.csv").symlink_to(owner / "runs.csv")
+            records, context = sweep_plot.load_sweep(self.folder)
+            with self.assertRaisesRegex(ValueError, "the owner's"):
+                sweep_plot.write_tables(records, sweep_plot.statistics(records, context), out)
+        self.assertEqual(list(owner.iterdir()), [], "nothing was created in the owner's folder")
 
     def test_bad_folders_are_refused(self):
         with tempfile.TemporaryDirectory() as empty:
