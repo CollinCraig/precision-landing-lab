@@ -15,6 +15,8 @@ It's early. Milestone M1, the first flight, is in progress.
 | MAVLink log exporter (CRC-checked) and a three.js replay viewer | Vision-based landing, abort and go-around logic |
 | Learner package: `scripts/learn init`, step tests, hints, mastery gate | Any measured landing accuracy |
 | Rust run validator (`plv`) and CI | |
+| Lua scripting in SITL, proven with an inert hello script (`docs/lua-scripting.md`) | The owner's Lua landing controller (`lua/landing/` is empty) |
+| A 100-seed SITL sweep with wind and sensor faults, and dispersion and failure plots (`docs/sweep.md`). It flies ArduPilot's own LAND as a baseline | Any sweep result for the owner's code |
 
 There are no landing-accuracy numbers yet. There won't be until they come from pre-registered, held-out seeds (`docs/plan/landing-lab-plan-v2.md`, section 7).
 
@@ -40,6 +42,7 @@ You need Linux, distrobox with an Ubuntu container, and an ArduPilot Copter 4.7.
 2. Connect MAVProxy: `mavproxy.py --master udpin:127.0.0.1:14550`.
 3. Export a flight log and replay it in the viewer: see `docs/export-flight.md`.
 4. Create a pilot repository for the learner exercises: `scripts/learn init` (see `docs/pilot-interface.md`).
+5. Run the seeded sweep: `python3 -m lab.sweep`. Then make the plots: `python3 -m lab.sweep_plot <sweep folder>` (see `docs/sweep.md`).
 
 ## Plan and decisions
 

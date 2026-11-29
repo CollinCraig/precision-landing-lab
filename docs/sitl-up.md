@@ -32,6 +32,14 @@ Run it inside the `landing-lab` container.
 - The script wipes the parameters at start. Use `--no-wipe` to keep them.
 - The work directory is `$HOME/sitl-run`. SITL writes `eeprom.bin` and logs there, not in the source tree.
 
+## Lua scripts, speed and a second simulator
+
+- `--lua DIR` switches Lua scripting on and loads the scripts in `DIR`. It adds `sitl/lua-scripting.parm` after `copter.parm` and makes `scripts` in the work directory a link to `DIR`. See `docs/lua-scripting.md`.
+- `--speedup N` runs the simulation N times faster (a whole number from 1 to 20, default 1).
+- `--port PORT` moves SERIAL0 to `udpclient:127.0.0.1:PORT` (default 14550). Each port other than 14550 has its own lock file, `sitl-up-PORT.lock`, so two simulators can run on two ports. Give MAVProxy or the runner the same port.
+- `--param-file FILE` adds a parameter defaults file after `copter.parm`. The sweep uses it for the wind of each run (`docs/sweep.md`).
+- With `--no-wipe` and without `--lua`, the launcher refuses to start while a `scripts` entry of an earlier Lua start is in the work directory. The kept parameters could load those scripts again.
+
 ## Optional UDP output
 
 Use `--udp-out 127.0.0.1:14551` to add SERIAL1 as `udpclient:127.0.0.1:14551`. The runner can then use `udpin:127.0.0.1:14551`.
@@ -50,3 +58,4 @@ Only 127.0.0.1 and ports 1024 to 65535 are valid. The port must differ from 1455
   Install them later in a venv with `pip install --require-hashes --only-binary :all: -r requirements-m1.lock`.
   Regenerate the lock with the command in its header.
 - The tests are in `tests/test_sitl_up.py`. They use a fake source tree and do not start SITL.
+- UDP 5501 is the same for every simulator. A second simulator on another `--port` still shares that RC input port.

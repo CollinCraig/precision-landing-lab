@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "pilot-template"
 # Platform pages with numbered setup, run and check procedures (D-047). Their prose is plain English.
 STE_PAGES = ("README.md", "docs/sitl-up.md", "docs/setup-wsl.md", "docs/export-flight.md",
-             "docs/learning/mastery-gate.md")
+             "docs/learning/mastery-gate.md", "docs/lua-scripting.md", "docs/sweep.md", "lua/landing/README.md")
 
 
 def read(path):

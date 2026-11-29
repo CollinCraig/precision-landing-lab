@@ -88,6 +88,90 @@ class SitlUpTests(unittest.TestCase):
             self.assertEqual(r.returncode, 2, bad)
             self.assertEqual(r.stdout, "")
 
+    def test_lua_option_adds_the_scripting_parameters_and_the_scripts_link(self):
+        lua = Path(self.tmp.name) / "my scripts"
+        lua.mkdir()
+        r = self.run_script("--print", "--lua", str(lua))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        link, command = [shlex.split(line) for line in r.stdout.strip().splitlines()[-2:]]
+        self.assertEqual(link, ["ln", "-sfn", str(lua), str(self.workdir / "scripts")])
+        defaults = command[command.index("--defaults") + 1].split(",")
+        self.assertEqual(defaults, [str(self.parm), str(ROOT / "sitl" / "lua-scripting.parm")])
+        self.assertFalse(self.workdir.exists(), "--print must not create the link")
+        plain = self.run_script("--print")
+        self.assertNotIn("lua-scripting.parm", plain.stdout)
+        self.assertNotIn("ln -sfn", plain.stdout)
+
+    def test_lua_start_links_the_folder_and_replaces_only_a_link(self):
+        self.record_fake()
+        first, second = Path(self.tmp.name) / "a", Path(self.tmp.name) / "b"
+        first.mkdir()
+        second.mkdir()
+        (first / "x.lua").write_text("-- synthetic\n")
+        for folder in (first, second):
+            r = self.run_script("--lua", str(folder))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(os.readlink(self.workdir / "scripts"), str(folder))
+        self.assertTrue((first / "x.lua").is_file(), "a new link never touches the old folder")
+        # Kept parameters could load the scripts of the earlier start again: refuse.
+        r = self.run_script("--no-wipe")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("earlier Lua start", r.stderr)
+        self.assertEqual(self.run_script().returncode, 0, "with a wipe, scripting is off and the link is harmless")
+        os.unlink(self.workdir / "scripts")
+        (self.workdir / "scripts").mkdir()
+        r = self.run_script("--lua", str(first))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("not a link made by sitl-up", r.stderr)
+        self.assertTrue((self.workdir / "scripts").is_dir())
+
+    def test_lua_needs_an_existing_folder(self):
+        for arguments in (["--lua"], ["--lua", "--print"], ["--lua", str(Path(self.tmp.name) / "missing")]):
+            r = self.run_script("--print", *arguments)
+            self.assertEqual(r.returncode, 2, arguments)
+            self.assertEqual(r.stdout, "")
+
+    def test_speedup_port_and_param_files(self):
+        extra = Path(self.tmp.name) / "run.parm"
+        extra.write_text("SIM_WIND_SPD 3\n")
+        r = self.run_script("--print", "--speedup", "10", "--port", "14720", "--param-file", str(extra),
+                            "--udp-out", "127.0.0.1:14550")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        command = shlex.split(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(command[command.index("--speedup") + 1], "10")
+        self.assertEqual(command[command.index("--serial0") + 1], "udpclient:127.0.0.1:14720")
+        self.assertEqual(command[command.index("--defaults") + 1], f"{self.parm},{extra}")
+        for bad in (["--speedup", "0"], ["--speedup", "21"], ["--speedup", "2.5"], ["--speedup", "x"],
+                    ["--port", "80"], ["--port", "70000"], ["--port", "14720;id"],
+                    ["--port", "14720", "--udp-out", "127.0.0.1:14720"],
+                    ["--param-file", str(Path(self.tmp.name) / "missing.parm")]):
+            r = self.run_script("--print", *bad)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertEqual(r.stdout, "")
+        comma = Path(self.tmp.name) / "a,b.parm"
+        comma.write_text("X 1\n")
+        self.assertEqual(self.run_script("--print", "--param-file", str(comma)).returncode, 2)
+
+    def test_each_port_has_its_own_lock(self):
+        self.install_fake("sleep 3\n")
+        env = self.env()
+        del env["SITL_LOCK_FILE"]
+        env["XDG_RUNTIME_DIR"] = str(Path(self.tmp.name) / "runtime")
+        first = subprocess.Popen([str(SCRIPT), "--port", "14720"], env=env, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        self.addCleanup(first.wait)
+        self.addCleanup(first.terminate)
+        deadline = time.time() + 5
+        while not (Path(env["XDG_RUNTIME_DIR"]) / "sitl-up-14720.lock").exists() and time.time() < deadline:
+            time.sleep(0.05)
+        same = subprocess.run([str(SCRIPT), "--port", "14720"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(same.returncode, 2)
+        self.assertIn("another sitl-up already runs", same.stderr)
+        self.install_fake("exit 0\n")  # the first process keeps its open binary; new starts use this one
+        other = subprocess.run([str(SCRIPT), "--port", "14721"], env=dict(env, SITL_BIN_SHA256=self.sha),
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(other.returncode, 0, other.stderr)
+
     def test_rejects_unknown_option(self):
         r = self.run_script("--print", "--bogus")
         self.assertEqual(r.returncode, 2)

@@ -17,12 +17,17 @@ SRC="${SITL_SRC_DIR:-$HOME/src/ardupilot}"
 WORKDIR="${SITL_WORKDIR:-$HOME/sitl-run}"
 HOME_LOC="-35.363261,149.165230,584,353" # CMAC, from Tools/autotest/locations.txt
 # SITL cannot bind TCP to 127.0.0.1 (it binds all interfaces), so SERIAL0 uses a UDP client to loopback.
-# MAVProxy connects with udpin:127.0.0.1:14550.
-SERIAL0="udpclient:127.0.0.1:14550"
-LOCK_FILE="${SITL_LOCK_FILE:-${XDG_RUNTIME_DIR:-$HOME/.cache}/sitl-up.lock}"
+# MAVProxy connects with udpin:127.0.0.1:14550 (or the port of --port).
+PORT=14550
 UDP_OUT=""
 WIPE=1
 PRINT=0
+SPEEDUP=1
+LUA_DIR=""
+PARAM_FILES=()
+# The repository root: the Lua parameter file is in sitl/.
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LUA_PARAMS="$REPO/sitl/lua-scripting.parm"
 
 usage() {
   cat <<USAGE
@@ -31,12 +36,18 @@ Start SITL only under the power supervisor (D-008): this script has no power che
   --print            Print the command and exit. Do not start SITL.
   --udp-out HOST:PORT  Also send MAVLink over UDP from SERIAL1. HOST must be 127.0.0.1.
                      The port must differ from 14550 (SERIAL0).
+  --port PORT        UDP port of SERIAL0 on 127.0.0.1 (default 14550). Use another port when a second
+                     SITL runs on this computer. Each port has its own lock file.
   --no-wipe          Keep the parameters in the work directory.
   --workdir DIR      Work directory (default: \$HOME/sitl-run).
+  --lua DIR          Enable Lua scripting (sitl/lua-scripting.parm: SCR_ENABLE and the heap size).
+                     Link DIR as the scripts directory of the work directory. See docs/lua-scripting.md.
+  --speedup N        Simulation speed, a whole number from 1 to 20 (default 1).
+  --param-file FILE  Add a parameter defaults file after copter.parm. You can repeat this option.
   -h, --help         Show this text.
 Environment: SITL_SRC_DIR (default \$HOME/src/ardupilot), SITL_WORKDIR, SITL_LOCK_FILE.
 The script checks the source commit, the source tree, copter.parm and the binary SHA-256 before it starts.
-SERIAL0 is udpclient:127.0.0.1:14550. Connect MAVProxy with --master=udpin:127.0.0.1:14550.
+SERIAL0 is udpclient:127.0.0.1:14550 (or the port of --port). Connect MAVProxy with --master=udpin:127.0.0.1:14550.
 USAGE
 }
 
@@ -47,22 +58,42 @@ while [ $# -gt 0 ]; do
     --print) PRINT=1 ;;
     --no-wipe) WIPE=0 ;;
     --udp-out) [ $# -ge 2 ] || die "--udp-out needs HOST:PORT"; UDP_OUT="$2"; shift ;;
+    --port) [ $# -ge 2 ] || die "--port needs a number"; PORT="$2"; shift ;;
     --workdir)
       [ $# -ge 2 ] || die "--workdir needs DIR"
       case "$2" in -*) die "--workdir needs DIR, not an option: $2" ;; esac
       WORKDIR="$2"; shift ;;
+    --lua)
+      [ $# -ge 2 ] || die "--lua needs DIR"
+      case "$2" in -*) die "--lua needs DIR, not an option: $2" ;; esac
+      LUA_DIR="$2"; shift ;;
+    --speedup) [ $# -ge 2 ] || die "--speedup needs a number"; SPEEDUP="$2"; shift ;;
+    --param-file)
+      [ $# -ge 2 ] || die "--param-file needs FILE"
+      case "$2" in -*) die "--param-file needs FILE, not an option: $2" ;; esac
+      PARAM_FILES+=("$2"); shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;
   esac
   shift
 done
 
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && [ $((10#$PORT)) -ge 1024 ] && [ $((10#$PORT)) -le 65535 ]   || die "--port must be 1024..65535"
+PORT=$((10#$PORT))
+SERIAL0="udpclient:127.0.0.1:$PORT"
+# One SITL for each port. The default port keeps the lock file name of earlier versions.
+lock_name="sitl-up.lock"
+[ "$PORT" -eq 14550 ] || lock_name="sitl-up-$PORT.lock"
+LOCK_FILE="${SITL_LOCK_FILE:-${XDG_RUNTIME_DIR:-$HOME/.cache}/$lock_name}"
 if [ -n "$UDP_OUT" ]; then
   [[ "$UDP_OUT" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]] || die "--udp-out must be 127.0.0.1:PORT"
   port="${BASH_REMATCH[1]}"
   [ $((10#$port)) -ge 1024 ] && [ $((10#$port)) -le 65535 ] || die "--udp-out port must be 1024..65535"
-  [ $((10#$port)) -ne 14550 ] || die "--udp-out port must differ from 14550 (SERIAL0)"
+  [ $((10#$port)) -ne "$PORT" ] || die "--udp-out port must differ from $PORT (SERIAL0)"
 fi
+[[ "$SPEEDUP" =~ ^[0-9]{1,2}$ ]] && [ $((10#$SPEEDUP)) -ge 1 ] && [ $((10#$SPEEDUP)) -le 20 ] \
+  || die "--speedup must be a whole number from 1 to 20"
+SPEEDUP=$((10#$SPEEDUP))
 [ "$(id -u)" -ne 0 ] || die "do not run as root"
 
 # Make paths absolute before any cd.
@@ -70,6 +101,8 @@ abspath() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;
 SRC="$(abspath "$SRC")"
 WORKDIR="$(abspath "$WORKDIR")"
 LOCK_FILE="$(abspath "$LOCK_FILE")"
+[ -z "$LUA_DIR" ] || LUA_DIR="$(abspath "$LUA_DIR")"
+for i in "${!PARAM_FILES[@]}"; do PARAM_FILES[i]="$(abspath "${PARAM_FILES[i]}")"; done
 
 BIN="$SRC/build/sitl/bin/arducopter"
 AUTOTEST="$SRC/Tools/autotest"
@@ -88,8 +121,29 @@ git -C "$SRC" show "$PIN_COMMIT:$DEFAULTS_REL" 2>/dev/null | cmp -s - "$DEFAULTS
 actual_sha="$(sha256sum "$BIN" | cut -d' ' -f1)"
 [ "$actual_sha" = "$PIN_SHA256" ] || die "binary sha256 $actual_sha differs from pin $PIN_SHA256"
 
-cmd=("$BIN" --model + --speedup 1 --sysid 1 --home "$HOME_LOC"
-     --defaults "$DEFAULTS" --autotest-dir "$AUTOTEST" --serial0 "$SERIAL0")
+# Extra defaults files come after copter.parm, so their values win. SITL takes one comma-separated list.
+defaults_list="$DEFAULTS"
+if [ -n "$LUA_DIR" ]; then
+  [ -d "$LUA_DIR" ] || die "--lua directory not found: $LUA_DIR"
+  PARAM_FILES=("$LUA_PARAMS" "${PARAM_FILES[@]}")
+fi
+for f in "${PARAM_FILES[@]}"; do
+  [ -f "$f" ] || die "parameter file not found: $f"
+  case "$f" in *,*) die "a parameter file path must not contain a comma: $f" ;; esac
+  defaults_list="$defaults_list,$f"
+done
+# SITL loads Lua scripts from ./scripts in the work directory. --lua makes that name a link to DIR.
+SCRIPTS_LINK="$WORKDIR/scripts"
+if [ -n "$LUA_DIR" ]; then
+  [ -L "$SCRIPTS_LINK" ] || [ ! -e "$SCRIPTS_LINK" ] \
+    || die "$SCRIPTS_LINK exists and is not a link made by sitl-up. Move it away."
+elif [ "$WIPE" -eq 0 ] && { [ -e "$SCRIPTS_LINK" ] || [ -L "$SCRIPTS_LINK" ]; }; then
+  # Kept parameters can have SCR_ENABLE=1. Then the scripts of an earlier start would load again.
+  die "$SCRIPTS_LINK exists from an earlier Lua start. Use --lua DIR again, or move it away."
+fi
+
+cmd=("$BIN" --model + --speedup "$SPEEDUP" --sysid 1 --home "$HOME_LOC"
+     --defaults "$defaults_list" --autotest-dir "$AUTOTEST" --serial0 "$SERIAL0")
 # Close every other serial port. SITL defaults would listen on TCP 5762 and 5763 on all interfaces.
 if [ -n "$UDP_OUT" ]; then cmd+=(--serial1 "udpclient:$UDP_OUT"); else cmd+=(--serial1 none); fi
 cmd+=(--serial2 none)
@@ -97,6 +151,7 @@ cmd+=(--serial2 none)
 
 if [ "$PRINT" -eq 1 ]; then
   printf 'cd %q\n' "$WORKDIR"
+  [ -z "$LUA_DIR" ] || printf 'ln -sfn %q %q\n' "$LUA_DIR" "$SCRIPTS_LINK"
   printf '%q ' "${cmd[@]}"; echo
   exit 0
 fi
@@ -107,5 +162,6 @@ mkdir -p "$(dirname "$LOCK_FILE")"
 exec 9>"$LOCK_FILE"
 flock -n 9 || die "another sitl-up already runs (lock: $LOCK_FILE)"
 mkdir -p "$WORKDIR"
+[ -z "$LUA_DIR" ] || ln -sfn "$LUA_DIR" "$SCRIPTS_LINK"
 cd "$WORKDIR"
 exec "${cmd[@]}"
