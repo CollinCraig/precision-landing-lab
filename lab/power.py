@@ -100,8 +100,9 @@ while ($true) {
 # named powershell.exe earlier on the search path must not supply the reading (review round 2).
 POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 INTERVAL = 0.5  # seconds between requests
-MAX_AGE = 2.0  # an answer counts only while its request is at most this old (guard clock)
-STABLE_COUNT = 3  # admission needs this many consecutive AC-online answers (0.5 s apart)
+MAX_AGE = 2.0  # an answer counts only when it is accepted at most this long after its request
+STABLE_COUNT = 3  # admission needs this many consecutive AC-online answers
+WINDOW = (STABLE_COUNT - 1) * INTERVAL  # they must span 1 s or more, first to last accepted answer
 LINE_LIMIT = 64  # bytes in one helper line, line feed included
 
 
@@ -161,12 +162,16 @@ def _stop_helper(process):
 class WindowsHostPower:
     """AC source for WSL: the Windows host's own power status, by request and answer.
 
-    One reader thread sends a numbered request every INTERVAL and waits for the matching
-    answer. Freshness uses this object's monotonic clock: an answer counts only when it
-    arrives within `max_age` of its request, so a delayed answer cannot pass as fresh.
+    One reader thread sends a numbered request and waits for the matching answer. It sends
+    the next request `interval` after it accepted the previous answer. Freshness uses this
+    object's monotonic clock, read under the lock when the answer is counted: an answer
+    counts only when it is accepted at most `max_age` after its request, and at most
+    `max_age` after the request of the previous accepted answer (no gap without a fresh
+    reading). So neither a delayed answer nor a delayed reader can pass as fresh.
     The first problem (an offline or unknown answer, a late or missing answer, garbage, a
     stopped helper) is kept until close(): a later online answer never erases it.
-    admit() returns ONLINE only after `stable` consecutive AC-online answers, the newest
+    admit() returns ONLINE only after `stable` consecutive AC-online answers that span at
+    least (stable - 1) * interval from the first to the last accepted answer, the newest
     one requested after admit() began. A call returns the current state.
     Call close() to stop the helper; it raises PowerReaderError when it cannot confirm that.
     """
@@ -181,6 +186,8 @@ class WindowsHostPower:
         self.lock = threading.Condition()
         self.answers = 0  # consecutive AC-online answers since the start
         self.newest = None  # request time of the newest AC-online answer
+        self.first_accepted = None  # guard-clock time when the first AC-online answer was accepted
+        self.last_accepted = None  # ... and when the newest one was accepted
         self.bad = None  # (ACState, detail) of the first problem, kept until close()
         self.closed = False
         self.process = None
@@ -193,6 +200,30 @@ class WindowsHostPower:
         if self.bad is None:
             self.bad = (state, detail)
         self.lock.notify_all()
+
+    def _accept(self, sent, text):
+        """Count one AC-online answer to the request sent at `sent`. Return the acceptance time.
+        Raise _Bad when the answer is late, or when the previous reading expired before it."""
+        with self.lock:
+            now = self.clock()
+            if now - sent > self.max_age:
+                raise _Bad(ACState.UNKNOWN, f"a Windows host power answer was accepted {now - sent:.3f} s "
+                                            f"after its request (limit {self.max_age:g} s)")
+            if self.newest is not None and now - self.newest > self.max_age:
+                raise _Bad(ACState.UNKNOWN, f"no fresh Windows host power reading for {now - self.newest:.3f} s "
+                                            f"(limit {self.max_age:g} s)")
+            self.answers += 1
+            self.newest = sent
+            if self.first_accepted is None:
+                self.first_accepted = now
+            self.last_accepted = now
+            self.detail = f"Windows host: AC online, {text}"
+            self.lock.notify_all()
+            return now
+
+    def _admissible(self, begin):  # call with the lock held
+        return (self.answers >= self.stable and self.newest is not None and self.newest >= begin
+                and self.last_accepted - self.first_accepted >= (self.stable - 1) * self.interval)
 
     def _start(self):  # call with the lock held
         try:
@@ -249,12 +280,8 @@ class WindowsHostPower:
                     raise _Bad(ACState.UNKNOWN, "unrequested Windows host power output")
                 if state is not ACState.ONLINE:
                     raise _Bad(state, f"Windows host: AC {state.value}, {text}")
-                with self.lock:
-                    self.answers += 1
-                    self.newest = sent
-                    self.detail = f"Windows host: AC online, {text}"
-                    self.lock.notify_all()
-                self._stop.wait(max(sent + self.interval - self.clock(), 0))
+                accepted = self._accept(sent, text)
+                self._stop.wait(max(accepted + self.interval - self.clock(), 0))
         except _Bad as exc:
             with self.lock:
                 self._fail(exc.state, exc.detail)
@@ -297,9 +324,10 @@ class WindowsHostPower:
                     self.lock.wait(min(0.1, max(deadline - self.clock(), 0)))
             return self._state()
 
-    def admit(self, timeout=None):
-        """Return ONLINE only after `stable` consecutive AC-online answers, the newest one
-        requested after this call began. Wait at most `timeout` (capped by start_timeout)."""
+    def admit(self, timeout=None, cancel=None):
+        """Return ONLINE only after `stable` consecutive AC-online answers that span at least
+        (stable - 1) * interval, the newest one requested after this call began. Wait at most
+        `timeout` (capped by start_timeout). Return UNKNOWN at once when `cancel()` is true."""
         timeout = self.start_timeout if timeout is None else max(min(timeout, self.start_timeout), 0)
         with self.lock:
             begin = self.clock()
@@ -307,12 +335,15 @@ class WindowsHostPower:
             if self.process is None and self.bad is None and not self.closed:
                 self._start()
             while not self.closed and self.bad is None:
-                if self.answers >= self.stable and self.newest is not None and self.newest >= begin:
+                if cancel is not None and cancel():
+                    self.detail = "the admission check stopped: a stop was requested"
+                    return ACState.UNKNOWN
+                if self._admissible(begin):
                     break
                 left = deadline - self.clock()
                 if left <= 0:
-                    self.detail = (f"no {self.stable} consecutive AC-online Windows host readings "
-                                   f"within {timeout:g} s")
+                    self.detail = (f"no {self.stable} consecutive AC-online Windows host readings over "
+                                   f"{(self.stable - 1) * self.interval:g} s within {timeout:g} s")
                     return ACState.UNKNOWN
                 self.lock.wait(min(0.1, left))
             return self._state()
@@ -354,7 +385,9 @@ class WallPowerGuard:
     Admission phases (before_connect, before_launch) use source.admit(timeout) when the
     source type has it (the Windows host reader: stable, fresh answers); else they call
     source(). `deadline` (monotonic) limits an admission wait; the runner sets it to the
-    end of the run budget. The source must not change system state.
+    end of the run budget. `cancel` (None, or a function without arguments) ends an
+    admission wait at once when it returns true; the supervisor sets it for a stop signal.
+    The source must not change system state.
     This callback never signals, polls, waits for, or reaps the child process.
     The runner owns process cleanup and calls close() after the run.
     Create a new guard for a new run. Unknown power always fails; there is no bypass.
@@ -363,6 +396,7 @@ class WallPowerGuard:
         self.source = default_source() if source is None else source
         self.failure = None
         self.deadline = None
+        self.cancel = None
 
     def __call__(self, phase, process):
         if phase not in ("before_connect", "before_launch", "poll"):
@@ -373,7 +407,7 @@ class WallPowerGuard:
             admit = getattr(type(self.source), "admit", None)
             if phase != "poll" and admit is not None:
                 left = None if self.deadline is None else max(self.deadline - time.monotonic(), 0)
-                state = admit(self.source, left)
+                state = admit(self.source, left, cancel=self.cancel)
             else:
                 state = self.source()
         except Exception:

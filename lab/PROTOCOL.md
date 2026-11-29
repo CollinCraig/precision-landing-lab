@@ -94,15 +94,18 @@ with no battery, or a laptop on its adapter); 0 is offline (on battery); any
 other value is unknown.
 
 - Freshness uses the guard's own monotonic clock, not a time from the helper.
-  An answer counts only when it arrives within 2 s of its request. A late answer,
+  The guard reads its clock again when it counts an answer: the answer counts only
+  when it is accepted within 2 s of its request, and within 2 s of the request of
+  the previous accepted answer. A delayed reader thread cannot make a late answer
+  fresh. The next request goes out 0.5 s after the previous answer was accepted. A late answer,
   a missing answer, the newest answer older than 2 s, a wrong request number,
   an incomplete or oversized line (more than 64 bytes), a status byte above 255,
   garbage, or a helper that cannot start or has stopped is unknown.
 - The first offline or unknown result is kept until `close()`. A later online
   answer never erases it.
 - Admission (`before_connect`, `before_launch`) needs 3 consecutive AC-online
-  answers, 0.5 s apart (1 s or more from the first to the third), and the newest
-  answer requested after the admission check began. The wait for this is limited
+  answers that span 1 s or more on the guard clock (first to last accepted answer),
+  and the newest answer requested after the admission check began. The wait for this is limited
   to the remaining run budget and to 10 s.
 - The runner stops the helper after the run (`guard.close()`); the helper also
   ends when its input pipe closes. `close()` raises when it cannot confirm that
@@ -117,9 +120,12 @@ power supervisor: `python3 -m lab.supervise -- scripts/sitl-up`. The supervisor
 uses the same guard and starts the command in a new process group that it owns.
 After AC loss, unknown power or a lost reading, it stops that whole group (TERM,
 grace, KILL) and reaps the leader. It never signals other processes. Ctrl-C,
-SIGTERM and SIGHUP stop the group in the same way. Exit status: 3 when power
+SIGTERM and SIGHUP stop the group in the same way. The signal handler only
+records the first request: it ends a power admission wait, and further signals
+cannot interrupt the stop (TERM, grace, KILL, reap). Exit status: 3 when power
 refuses the start, 4 when AC loss stopped the command, 5 when cleanup cannot be
-confirmed, else the status of the command.
+confirmed, 128 + the signal number after a stop signal (also during the power
+check), else the status of the command.
 
 Offline or unknown status prevents connection and child launch. During a run,
 either status stops the child process group. The runner writes the failure

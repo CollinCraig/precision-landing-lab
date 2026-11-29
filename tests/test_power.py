@@ -20,13 +20,15 @@ from lab.supervise import AC_LOST, REFUSED, main as supervise_main, supervise
 from test_runner import Fake, metadata, packet, RECEIVE_TWO, SUCCESS
 
 
-def helper(*answers, then="repeat", ready=True, delay=0.0):
+def helper(*answers, then="repeat", ready=True, delay=0.0, delays=(), log=None):
     """A stand-in for the PowerShell helper (same protocol): print "ready", then answer each
     request "q <n>" with "power <n> <answer>". After the last answer: repeat it, go silent, or exit.
-    An answer that contains "<n>" is printed as it is, with <n> replaced. `delay` holds back each answer."""
+    An answer that contains "<n>" is printed as it is, with <n> replaced. `delay` holds back each answer;
+    `delays` holds back the first answers one by one. `log` gets one line per answer: the CLOCK_MONOTONIC
+    time (the clock of time.monotonic() in the test) just before the answer is written."""
     code = (
         "import sys, time\n"
-        f"answers, then, delay = {list(answers)!r}, {then!r}, {delay!r}\n"
+        f"answers, then, delay, delays, log = {list(answers)!r}, {then!r}, {delay!r}, {list(delays)!r}, {log!r}\n"
         f"if {ready!r}:\n    print('ready', flush=True)\n"
         "index = 0\n"
         "for line in sys.stdin:\n"
@@ -34,11 +36,20 @@ def helper(*answers, then="repeat", ready=True, delay=0.0):
         "    if index >= len(answers) and then == 'exit':\n        sys.exit(0)\n"
         "    if index >= len(answers) and then == 'silent':\n        time.sleep(60)\n"
         "    answer = answers[min(index, len(answers) - 1)]\n"
+        "    time.sleep(delays[index] if index < len(delays) else delay)\n"
         "    index += 1\n"
-        "    time.sleep(delay)\n"
+        "    if log:\n        with open(log, 'a') as stream:\n            stream.write(f'{time.monotonic()!r}\\n')\n"
         "    sys.stdout.write((answer.replace('<n>', n) if '<n>' in answer else f'power {n} {answer}') + '\\n')\n"
         "    sys.stdout.flush()\n")
     return [sys.executable, "-u", "-c", code]
+
+
+class FakeClock:
+    def __init__(self, now=100.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
 
 
 DESKTOP = "1 128"  # AC online, no system battery
@@ -199,6 +210,96 @@ class WindowsHostPowerTests(unittest.TestCase):
         guard = WallPowerGuard(self.host(helper(DESKTOP, DESKTOP, UNKNOWN, DESKTOP)))
         with self.assertRaises(RunFailure):
             guard("before_connect", None)
+
+    def test_answer_accepted_after_its_deadline_is_stale(self):
+        """Review round 3, finding 2: the reader checked the deadline only before it waited for data.
+        Here the reader stalls for 0.45 s after it reads answer 1 (limit 0.2 s), before it counts it."""
+        real_read = os.read
+        stalled = []
+
+        def slow_read(fd, size):
+            chunk = real_read(fd, size)
+            if chunk.startswith(b"power 1 ") and not stalled:
+                stalled.append(fd)
+                time.sleep(0.45)  # a delayed reader thread: the answer is old when it is counted
+            return chunk
+
+        with patch("lab.power.os.read", side_effect=slow_read):
+            source = self.host(helper(DESKTOP), interval=0.02, max_age=0.2)
+            self.assertIsNot(source.admit(3), ACState.ONLINE)
+        self.assertTrue(stalled)
+        self.assertIn("accepted", source.detail)
+        self.assertIn("after its request (limit 0.2 s)", source.detail)
+        self.assertEqual(source.answers, 0)  # the late answer never counted
+        self.assertIs(source(), ACState.UNKNOWN)  # and the problem stays
+
+    def test_deadline_boundaries_on_the_guard_clock(self):
+        """At the limit an answer counts; just past it, it is stale. Same for the gap after the previous reading."""
+        clock = FakeClock()
+        source = WindowsHostPower(["unused"], max_age=2.0, clock=clock)
+        sent = clock.now
+        clock.now = sent + 2.0  # exactly at the per-request limit
+        self.assertEqual(source._accept(sent, "t"), sent + 2.0)
+        self.assertEqual(source.answers, 1)
+        with self.assertRaisesRegex(power._Bad, "after its request"):
+            source._accept(clock.now - 2.000001, "t")  # just past the per-request limit
+        # Gap: the previous accepted answer was requested at `sent`. The next request is fresh itself.
+        clock.now = sent + 2.0 + 0.5
+        with self.assertRaisesRegex(power._Bad, "no fresh Windows host power reading"):
+            source._accept(clock.now - 0.1, "t")  # 2.5 s after the previous request
+        source = WindowsHostPower(["unused"], max_age=2.0, clock=clock)
+        source._accept(clock.now, "t")
+        previous = clock.now
+        clock.now = previous + 2.0  # exactly at the gap limit
+        source._accept(previous + 1.6, "t")
+        self.assertEqual(source.answers, 2)
+        previous = previous + 1.6
+        clock.now = previous + 2.000001  # just past the gap limit (request itself 0.4 s old)
+        with self.assertRaisesRegex(power._Bad, "no fresh"):
+            source._accept(clock.now - 0.4, "t")
+        self.assertEqual(source.answers, 2)
+
+    def test_admission_window_boundaries(self):
+        """3 answers must span (3 - 1) * 0.5 s = 1 s on the guard clock, first to last accepted answer."""
+        self.assertEqual(power.WINDOW, 1.0)
+        clock = FakeClock(0.0)
+        source = WindowsHostPower(["unused"], clock=clock)  # default interval 0.5 s, max age 2 s
+        for at in (0.0, 0.5):
+            clock.now = at
+            source._accept(at, "t")
+        clock.now = 0.999999
+        source._accept(0.999999, "t")
+        self.assertEqual(source.answers, 3)
+        self.assertFalse(source._admissible(0.0))  # just short of the window
+        clock.now = 1.0
+        source._accept(1.0, "t")
+        self.assertTrue(source._admissible(0.0))  # four answers, 1.0 s: at the window
+        source = WindowsHostPower(["unused"], clock=clock)
+        for at in (0.0, 0.5, 1.0):
+            clock.now = at
+            source._accept(at, "t")
+        self.assertTrue(source._admissible(0.0))  # exactly 3 answers at exactly 1.0 s
+        self.assertFalse(source._admissible(1.0 + 1e-6))  # the newest answer was requested before the check
+
+    def test_uneven_helper_latency_cannot_shorten_the_window(self):
+        """Review round 3, finding 2: the first answer was 0.5 s late, so the next request went out at once.
+        Three answers arrived at about 0.0, 0.0 and 0.5 s and admitted the start. Default timings."""
+        log = self.root_log()
+        source = self.host(helper(DESKTOP, delays=[0.5], log=str(log)), interval=power.INTERVAL,
+                           max_age=power.MAX_AGE)
+        self.assertIs(source.admit(), ACState.ONLINE)
+        counted = source.answers
+        written = [float(x) for x in log.read_text().split()][:counted]
+        self.assertGreaterEqual(counted, power.STABLE_COUNT)
+        self.assertGreaterEqual(written[power.STABLE_COUNT - 1] - written[0], power.WINDOW)
+        for earlier, later in zip(written, written[1:]):
+            self.assertGreaterEqual(later - earlier, power.INTERVAL)  # next request 0.5 s after acceptance
+        self.assertGreaterEqual(source.last_accepted - source.first_accepted, power.WINDOW)
+
+    def root_log(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return Path(temp.name) / "answers.log"
 
     def test_admission_wait_stays_inside_the_run_budget(self):
         """Review round 2, finding 6: a silent helper used the full start wait on a short run."""
@@ -407,6 +508,105 @@ class SuperviseTests(unittest.TestCase):
         self.assertEqual(code, 128 + signal.SIGTERM)
         self.assert_stopped(marker)
         self.assertIsNot(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)  # handlers restored
+
+    def quiet_sigterm(self):
+        """Keep a stray test SIGTERM from ending the test process outside supervise()."""
+        previous = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+
+    def kill_leftovers(self, marker):
+        def kill():
+            if marker.exists():
+                for pid in json.loads(marker.read_text()):
+                    try:
+                        os.kill(pid, signal.SIGKILL)  # only the stand-in processes of this test
+                    except ProcessLookupError:
+                        pass
+        self.addCleanup(kill)
+
+    def test_repeated_sigterm_cannot_skip_group_cleanup(self):
+        """Review round 3, finding 3: a second SIGTERM at the start of cleanup raised out of supervise()
+        and left the child running. Here one SIGTERM comes from a timer, then one more at every cleanup
+        step: each signal-handler change, the start of the group stop, and twice during its grace time."""
+        self.quiet_sigterm()
+        marker = self.root / "pids.json"
+        self.kill_leftovers(marker)
+        first = threading.Event()
+        sent = []
+
+        def term():
+            sent.append(time.monotonic())
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        def first_term():
+            first.set()  # before the signal: the main thread may change handlers at once
+            term()
+
+        real_signal, real_stop = signal.signal, stop_child
+
+        def storm_signal(sig, handler):
+            if first.is_set():
+                term()  # another SIGTERM just before each handler change
+            return real_signal(sig, handler)
+
+        def storm_stop(process, grace):
+            term()
+            timers = [threading.Timer(t, term) for t in (0.001, grace / 2)]
+            for timer in timers:
+                timer.start()
+            try:
+                real_stop(process, grace=grace)
+            finally:
+                for timer in timers:
+                    timer.cancel()
+
+        timer = threading.Timer(1.0, first_term)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with patch("lab.supervise.signal.signal", side_effect=storm_signal), \
+                patch("lab.supervise.stop_child", side_effect=storm_stop):
+            code = supervise(self.stand_in(marker), guard=WallPowerGuard(lambda: ACState.ONLINE), grace=0.2,
+                             out=io.StringIO())
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertGreaterEqual(len(sent), 4)
+        self.assert_stopped(marker)
+        leader = json.loads(marker.read_text())[0]
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(leader, os.WNOHANG)  # the leader was reaped
+
+    def test_burst_of_signals_stops_the_group_once(self):
+        """Two quick SIGTERMs and a SIGINT: the group stops and the first signal sets the status."""
+        self.quiet_sigterm()
+        marker = self.root / "pids.json"
+        self.kill_leftovers(marker)
+        timers = [threading.Timer(t, os.kill, (os.getpid(), sig))
+                  for t, sig in ((1.0, signal.SIGTERM), (1.002, signal.SIGTERM), (1.01, signal.SIGINT))]
+        for timer in timers:
+            timer.start()
+            self.addCleanup(timer.cancel)
+        code = supervise(self.stand_in(marker), guard=WallPowerGuard(lambda: ACState.ONLINE), grace=0.2,
+                         out=io.StringIO())
+        for timer in timers:
+            timer.join()
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assert_stopped(marker)
+
+    def test_signal_during_admission_reports_the_signal(self):
+        """Review round 3, finding 3: SIGTERM during the power check returned 3 (refused), not 143."""
+        self.quiet_sigterm()
+        silent = [sys.executable, "-c", "import time; time.sleep(60)"]
+        source = WindowsHostPower(silent, start_timeout=10, **FAST)
+        timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        launch = Mock()
+        start = time.monotonic()
+        code = supervise(["unused"], guard=WallPowerGuard(source), popen=launch, out=io.StringIO())
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertLess(time.monotonic() - start, 3)  # the admission wait ended at the signal, not after 10 s
+        launch.assert_not_called()
+        self.assertIsNotNone(source.process.poll())  # the helper stopped
+        self.assertIn("stop was requested", source.detail)
 
     def test_cli_installs_guard(self):
         with patch("lab.supervise.WallPowerGuard", return_value=WallPowerGuard(lambda: ACState.UNKNOWN)) as constructor, \
