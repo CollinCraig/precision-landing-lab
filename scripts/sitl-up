@@ -14,7 +14,7 @@ PIN_SHA256="${SITL_BIN_SHA256:-$BUILTIN_SHA256}"
 [ "$PIN_SHA256" = "$BUILTIN_SHA256" ] || echo "sitl-up: WARNING: SITL_BIN_SHA256 overrides the pinned binary hash." >&2
 
 SRC="${SITL_SRC_DIR:-$HOME/src/ardupilot}"
-WORKDIR="${SITL_WORKDIR:-$HOME/sitl-run}"
+WORKDIR="${SITL_WORKDIR:-}" # default: $HOME/sitl-run, or $HOME/sitl-run-PORT for another port (set below)
 HOME_LOC="-35.363261,149.165230,584,353" # CMAC, from Tools/autotest/locations.txt
 # SITL cannot bind TCP to 127.0.0.1 (it binds all interfaces), so SERIAL0 uses a UDP client to loopback.
 # MAVProxy connects with udpin:127.0.0.1:14550 (or the port of --port).
@@ -23,6 +23,7 @@ UDP_OUT=""
 WIPE=1
 PRINT=0
 SPEEDUP=1
+INSTANCE=0
 LUA_DIR=""
 PARAM_FILES=()
 # The repository root: the Lua parameter file is in sitl/.
@@ -35,17 +36,21 @@ Usage: python3 -m lab.supervise -- scripts/sitl-up [options]
 Start SITL only under the power supervisor (D-008): this script has no power check.
   --print            Print the command and exit. Do not start SITL.
   --udp-out HOST:PORT  Also send MAVLink over UDP from SERIAL1. HOST must be 127.0.0.1.
-                     The port must differ from 14550 (SERIAL0).
+                     The port must differ from the SERIAL0 port. It is locked like a SERIAL0 port.
   --port PORT        UDP port of SERIAL0 on 127.0.0.1 (default 14550). Use another port when a second
-                     SITL runs on this computer. Each port has its own lock file.
+                     SITL runs on this computer. Each port has its own lock file and work directory.
+  --instance N       SITL instance number, 0 to 9 (default 0). Instance N moves the other SITL ports
+                     (for example RC input, UDP 5501) by 10 times N. Give a second SITL its own number.
   --no-wipe          Keep the parameters in the work directory.
-  --workdir DIR      Work directory (default: \$HOME/sitl-run).
+  --workdir DIR      Work directory (default: \$HOME/sitl-run, or \$HOME/sitl-run-PORT with --port).
+                     Only one SITL uses a work directory at a time.
   --lua DIR          Enable Lua scripting (sitl/lua-scripting.parm: SCR_ENABLE and the heap size).
                      Link DIR as the scripts directory of the work directory. See docs/lua-scripting.md.
   --speedup N        Simulation speed, a whole number from 1 to 20 (default 1).
   --param-file FILE  Add a parameter defaults file after copter.parm. You can repeat this option.
   -h, --help         Show this text.
-Environment: SITL_SRC_DIR (default \$HOME/src/ardupilot), SITL_WORKDIR, SITL_LOCK_FILE.
+Environment: SITL_SRC_DIR (default \$HOME/src/ardupilot), SITL_WORKDIR, SITL_LOCK_FILE,
+SITL_ENDPOINT_LOCK_FILE. A sweep or test that reserved the port sets SITL_ENDPOINT_RESERVED=1.
 The script checks the source commit, the source tree, copter.parm and the binary SHA-256 before it starts.
 SERIAL0 is udpclient:127.0.0.1:14550 (or the port of --port). Connect MAVProxy with --master=udpin:127.0.0.1:14550.
 USAGE
@@ -68,6 +73,7 @@ while [ $# -gt 0 ]; do
       case "$2" in -*) die "--lua needs DIR, not an option: $2" ;; esac
       LUA_DIR="$2"; shift ;;
     --speedup) [ $# -ge 2 ] || die "--speedup needs a number"; SPEEDUP="$2"; shift ;;
+    --instance) [ $# -ge 2 ] || die "--instance needs a number"; INSTANCE="$2"; shift ;;
     --param-file)
       [ $# -ge 2 ] || die "--param-file needs FILE"
       case "$2" in -*) die "--param-file needs FILE, not an option: $2" ;; esac
@@ -82,14 +88,24 @@ done
 PORT=$((10#$PORT))
 SERIAL0="udpclient:127.0.0.1:$PORT"
 # One SITL for each port. The default port keeps the lock file name of earlier versions.
-lock_name="sitl-up.lock"
-[ "$PORT" -eq 14550 ] || lock_name="sitl-up-$PORT.lock"
-LOCK_FILE="${SITL_LOCK_FILE:-${XDG_RUNTIME_DIR:-$HOME/.cache}/$lock_name}"
+LOCK_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache}"
+port_lock() { if [ "$1" -eq 14550 ]; then printf '%s/sitl-up.lock' "$LOCK_DIR"; else printf '%s/sitl-up-%s.lock' "$LOCK_DIR" "$1"; fi; }
+LOCK_FILE="${SITL_LOCK_FILE:-$(port_lock "$PORT")}"
+# A sweep or test reserves the port with this lock before it binds a receiver (lab/endpoint.py).
+ENDPOINT_LOCK="${SITL_ENDPOINT_LOCK_FILE:-$LOCK_DIR/sitl-endpoint-$PORT.lock}"
+OUT_PORT=""
 if [ -n "$UDP_OUT" ]; then
   [[ "$UDP_OUT" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]] || die "--udp-out must be 127.0.0.1:PORT"
   port="${BASH_REMATCH[1]}"
   [ $((10#$port)) -ge 1024 ] && [ $((10#$port)) -le 65535 ] || die "--udp-out port must be 1024..65535"
   [ $((10#$port)) -ne "$PORT" ] || die "--udp-out port must differ from $PORT (SERIAL0)"
+  OUT_PORT=$((10#$port))
+fi
+[[ "$INSTANCE" =~ ^[0-9]$ ]] || die "--instance must be a whole number from 0 to 9"
+# Each port has its own default work directory, so two ports never share parameters, logs or scripts.
+if [ -z "$WORKDIR" ]; then
+  WORKDIR="$HOME/sitl-run"
+  [ "$PORT" -eq 14550 ] || WORKDIR="$HOME/sitl-run-$PORT"
 fi
 [[ "$SPEEDUP" =~ ^[0-9]{1,2}$ ]] && [ $((10#$SPEEDUP)) -ge 1 ] && [ $((10#$SPEEDUP)) -le 20 ] \
   || die "--speedup must be a whole number from 1 to 20"
@@ -101,6 +117,22 @@ abspath() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;
 SRC="$(abspath "$SRC")"
 WORKDIR="$(abspath "$WORKDIR")"
 LOCK_FILE="$(abspath "$LOCK_FILE")"
+ENDPOINT_LOCK="$(abspath "$ENDPOINT_LOCK")"
+
+# The owner's folder (lua/landing) is never a write destination, also not through a link.
+PROTECTED=("$REPO/lua/landing")
+[ -z "${SITL_EXTRA_PROTECTED_DIR:-}" ] || PROTECTED+=("$SITL_EXTRA_PROTECTED_DIR")
+refuse_protected() {
+  local real root
+  real="$(realpath -m -- "$1")"
+  for root in "${PROTECTED[@]}"; do
+    root="$(realpath -m -- "$root")"
+    case "$real/" in "$root"/*) die "$2 ($1) resolves inside $root. That folder is the owner's: the platform never writes there" ;; esac
+  done
+}
+refuse_protected "$WORKDIR" "the work directory"
+refuse_protected "$LOCK_FILE" "the lock file"
+refuse_protected "$ENDPOINT_LOCK" "the port reservation lock file"
 [ -z "$LUA_DIR" ] || LUA_DIR="$(abspath "$LUA_DIR")"
 for i in "${!PARAM_FILES[@]}"; do PARAM_FILES[i]="$(abspath "${PARAM_FILES[i]}")"; done
 
@@ -147,6 +179,7 @@ cmd=("$BIN" --model + --speedup "$SPEEDUP" --sysid 1 --home "$HOME_LOC"
 # Close every other serial port. SITL defaults would listen on TCP 5762 and 5763 on all interfaces.
 if [ -n "$UDP_OUT" ]; then cmd+=(--serial1 "udpclient:$UDP_OUT"); else cmd+=(--serial1 none); fi
 cmd+=(--serial2 none)
+[ "$INSTANCE" -eq 0 ] || cmd+=(--instance "$INSTANCE")
 [ "$WIPE" -eq 0 ] || cmd+=(--wipe)
 
 if [ "$PRINT" -eq 1 ]; then
@@ -161,7 +194,33 @@ command -v flock >/dev/null 2>&1 || die "flock not found (install util-linux)"
 mkdir -p "$(dirname "$LOCK_FILE")"
 exec 9>"$LOCK_FILE"
 flock -n 9 || die "another sitl-up already runs (lock: $LOCK_FILE)"
+# A reader that reserved the port (a sweep, a test) starts its own launcher with SITL_ENDPOINT_RESERVED=1.
+# Every other launcher stays away from a reserved port: its SITL would send into that reader.
+mkdir -p "$(dirname "$ENDPOINT_LOCK")"
+exec 8>>"$ENDPOINT_LOCK"
+if flock -n 8; then
+  [ "${SITL_ENDPOINT_RESERVED:-}" != 1 ] \
+    || die "SITL_ENDPOINT_RESERVED is set, but nobody holds the reservation of port $PORT (lock: $ENDPOINT_LOCK)"
+else
+  [ "${SITL_ENDPOINT_RESERVED:-}" = 1 ] \
+    || die "UDP port $PORT is reserved by a running sweep or test (lock: $ENDPOINT_LOCK). Use --port with a free port"
+fi
+exec 8>&-
+# SERIAL1 sends to a second port. Hold that port like a SERIAL0 port (fd 7, kept until SITL exits).
+if [ -n "$OUT_PORT" ]; then
+  out_lock="$(port_lock "$OUT_PORT")"
+  mkdir -p "$LOCK_DIR"
+  exec 7>"$out_lock"
+  flock -n 7 || die "UDP port $OUT_PORT (--udp-out) belongs to another sitl-up (lock: $out_lock)"
+  exec 6>>"$LOCK_DIR/sitl-endpoint-$OUT_PORT.lock"
+  flock -n 6 || die "UDP port $OUT_PORT (--udp-out) is reserved by a running sweep or test"
+  exec 6>&-
+fi
 mkdir -p "$WORKDIR"
+# One SITL for each work directory (fd 5, kept until SITL exits). The lock is on the directory itself,
+# so another name for the same directory meets the same lock.
+exec 5<"$WORKDIR"
+flock -n 5 || die "another sitl-up already uses the work directory $WORKDIR"
 [ -z "$LUA_DIR" ] || ln -sfn "$LUA_DIR" "$SCRIPTS_LINK"
 cd "$WORKDIR"
 exec "${cmd[@]}"

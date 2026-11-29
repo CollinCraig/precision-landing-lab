@@ -6,17 +6,18 @@ arms, sets the seeded fault parameters at their times and records what the vehic
 With a Lua script loaded (the owner's controller), the same code runs: the script decides
 what the vehicle does, and this module still only observes and scores.
 
-Simulator truth (SIM_STATE) is used for scoring only. Nothing here sends it to the vehicle.
+Simulator truth (SIM_STATE) has three uses here, and docs/sweep.md names them: the mission
+setup (home and pad coordinates of the uploaded mission items), the fault timing (the descent
+start that the fault schedule counts from) and the scoring (touchdown point and speed).
 """
 import collections
 import math
-import os
 import time
 
 from .link import RunFailure, diag_id
 
 M_PER_DEG = 111319.49  # metres for one degree of latitude
-AUTO, LAND_MODE = 3, 9
+AUTO, GUIDED, LAND_MODE = 3, 4, 9
 PREARM_OK = 0x10000000  # SYS_STATUS health bit MAV_SYS_STATUS_PREARM_CHECK
 MSG = {"GLOBAL_POSITION_INT": 33, "SIM_STATE": 108, "EXTENDED_SYS_STATE": 245,
        "MISSION_CURRENT": 42, "SYS_STATUS": 1, "EKF_STATUS_REPORT": 193}
@@ -25,6 +26,58 @@ INTERVAL_US = {"GLOBAL_POSITION_INT": 50000, "SIM_STATE": 50000, "EXTENDED_SYS_S
 CMD_SET_MODE, CMD_ARM, CMD_INTERVAL, CMD_MISSION_START = 176, 400, 511, 300
 NAV_WAYPOINT, NAV_LOITER_TIME, NAV_LAND, NAV_TAKEOFF = 16, 19, 21, 22
 ABORT_MARK = "PLL-ABORT"  # a controller declares an abort with a STATUSTEXT that starts with this
+# Takeover evidence (B5): the sweep driver never asks for GUIDED, and ArduPilot's failsafes do not
+# select it. So GUIDED while armed and airborne shows that a loaded script took control.
+TAKEOVER_RULE = "mode GUIDED (4) while armed and airborne; the sweep driver never requests GUIDED"
+
+
+# How ArduPilot Copter starts its failsafe messages. Free text with the word elsewhere does not count.
+FAILSAFE_STARTS = ("ekf failsafe", "ekf variance", "radio failsafe", "gcs failsafe", "battery failsafe",
+                   "terrain failsafe", "dead reckoning failsafe", "failsafe")
+
+
+def text_event(text):
+    """Name the event that one STATUSTEXT reports: abort, lua_error, crash, failsafe or None.
+
+    Only ArduPilot's own message shapes count. A pre-arm warning, a recovery notice ("... Cleared")
+    or free text that happens to hold the word is not an event.
+    """
+    low = text.lower()
+    if text.startswith(ABORT_MARK):
+        return "abort"
+    if text.startswith("Lua:"):
+        return "lua_error"
+    if low.startswith(("prearm:", "arm:")) or "cleared" in low:
+        return None
+    if low.startswith("crash:"):
+        return "crash"
+    if low.startswith(FAILSAFE_STARTS):
+        return "failsafe"
+    return None
+
+
+def exposure(fault, actions):
+    """Say what the recorded parameter changes prove about the assigned fault of one run.
+
+    `injected` is "confirmed" only when every switch-on request was sent and each one got its own
+    PARAM_VALUE reply with the switch-on value. A reply to the switch-off request never counts for
+    it. `complete` is true only when the fault was also switched off and that was confirmed, so the
+    vehicle met the whole registered duration.
+    """
+    kind = fault["kind"]
+    if kind == "none":
+        return {"assigned": "none", "injected": "none", "cleared": "none", "complete": True}
+    expected = dict(zip(("on", "off"), map(len, fault_actions(fault, 0.0))))
+
+    def state(phase):
+        chosen = [a for a in actions if a["phase"] == phase]
+        if not chosen:
+            return "not_sent"
+        return "confirmed" if len(chosen) == expected[phase] and all(a["confirmed"] for a in chosen) else "unconfirmed"
+
+    injected, cleared = state("on"), state("off")
+    return {"assigned": kind, "injected": injected, "cleared": cleared,
+            "complete": injected == "confirmed" and cleared == "confirmed"}
 
 
 def offset_m(lat, lon, ref_lat, ref_lon):
@@ -75,7 +128,7 @@ class Flight:
         self.seq = None              # active mission item
         self.recent = collections.deque(maxlen=64)  # (sim_t, downward speed) for the touchdown speed
         self.last_gcs_heartbeat = 0.0
-        self.pending = {}            # parameter name -> value, until its PARAM_VALUE echo arrives
+        self.telemetry_ready = False  # true when truth, estimate and heartbeat have all arrived
         self.mission_msgs = collections.deque()  # MISSION_REQUEST(_INT) and MISSION_ACK, in order
         self.land_seq = None
         self.obs = self.empty()
@@ -85,7 +138,8 @@ class Flight:
         """An observation in which nothing happened yet."""
         return {"armed_s": None, "airborne_s": None, "descent_s": None, "touchdown_s": None,
                 "disarmed_s": None, "end_s": None, "max_height_m": 0.0, "touchdown": None,
-                "final": None, "statustext": [], "modes": [], "fault_actions": [],
+                "final": None, "statustext": [], "events": [], "modes": [], "fault_actions": [],
+                "takeover": None,
                 "stop": None, "stop_detail": None}
 
     # --- link -------------------------------------------------------------------------------
@@ -140,6 +194,8 @@ class Flight:
                 o["disarmed_s"] = self.sim_t
                 self.evidence.event("disarmed", "autopilot")
             self.armed = armed
+            if armed and self.mode == GUIDED and o["airborne_s"] is not None and o["takeover"] is None:
+                o["takeover"] = {"t_sim_s": self.sim_t, "mode": GUIDED}
         elif kind == "SYS_STATUS":
             self.prearm_ok = bool(msg.onboard_control_sensors_health & PREARM_OK)
         elif kind == "MISSION_CURRENT":
@@ -147,15 +203,21 @@ class Flight:
         elif kind in ("MISSION_REQUEST_INT", "MISSION_REQUEST", "MISSION_ACK"):
             self.mission_msgs.append((kind, msg))
         elif kind == "STATUSTEXT":
-            if len(o["statustext"]) < 300:
-                o["statustext"].append([self.sim_t, msg.severity, msg.text.rstrip("\0")])
+            text = msg.text.rstrip("\0")
+            if len(o["statustext"]) < 300:  # display copy; the classifier reads `events`
+                o["statustext"].append([self.sim_t, msg.severity, text])
+            event = text_event(text)
+            if event and sum(1 for e in o["events"] if e[1] == event) < 50:
+                o["events"].append([self.sim_t, event, "before_arming" if o["armed_s"] is None else "after_arming", text])
         elif kind == "PARAM_VALUE":
+            # One reply confirms one request: the oldest open request for this parameter that asked
+            # for this value. A reply with the switch-off value can never confirm a switch-on.
             name = msg.param_id.rstrip("\0")
-            if name in self.pending and math.isclose(msg.param_value, self.pending[name], rel_tol=1e-5, abs_tol=1e-9):
-                del self.pending[name]
-                for action in o["fault_actions"]:
-                    if action["param"] == name and not action["confirmed"]:
-                        action["confirmed"] = True
+            for action in o["fault_actions"]:
+                if action["param"] == name and not action["confirmed"] \
+                        and math.isclose(msg.param_value, action["value"], rel_tol=1e-5, abs_tol=1e-9):
+                    action["confirmed"], action["confirmed_t_sim_s"] = True, self.sim_t
+                    break
 
     def height(self):
         return None if self.truth is None or self.ground is None else self.truth[2] - self.ground[2]
@@ -175,20 +237,23 @@ class Flight:
                 and o["max_height_m"] >= 0.8 * self.mission["takeoff_alt_m"]:
             o["descent_s"] = self.sim_t
             self.evidence.event("descent_started", "truth")
-        if o["touchdown_s"] is None and o["descent_s"] is not None and h < 0.10:
+        # Any return to the ground after the vehicle was airborne is a touchdown. It does not need the
+        # nominal descent above: a vehicle that climbs to 3 m and falls is scored too.
+        if o["touchdown_s"] is None and h < 0.10:
             o["touchdown_s"] = self.sim_t
             speeds = [vd for t, vd in self.recent if self.sim_t - t <= 0.5]
-            o["touchdown"] = dict(self.position(), speed_mps=round(max(speeds + [0.0]), 3))
+            o["touchdown"] = dict(self.position(), speed_mps=max(speeds + [0.0]))
             self.evidence.event("touchdown", "truth")
 
     def position(self):
-        """Truth and estimated position relative to the pad centre, in metres."""
+        """Truth and estimated position relative to the pad centre, in metres. Not rounded: the
+        classifier and the CEP use these values, and only the tables round them."""
         north, east = offset_m(self.truth[0], self.truth[1], *self.pad)
-        result = {"t_sim_s": self.sim_t, "north_err_m": round(north, 3), "east_err_m": round(east, 3),
-                  "radial_err_m": round(math.hypot(north, east), 3)}
+        result = {"t_sim_s": self.sim_t, "north_err_m": north, "east_err_m": east,
+                  "radial_err_m": math.hypot(north, east)}
         if self.estimate is not None:
             n, e = offset_m(self.estimate[0], self.estimate[1], *self.pad)
-            result["estimate_radial_err_m"] = round(math.hypot(n, e), 3)
+            result["estimate_radial_err_m"] = math.hypot(n, e)
         return result
 
     def wait(self, done, sim_limit, what):
@@ -203,9 +268,8 @@ class Flight:
         self.mav.mav.command_long_send(1, 1, command, 0, *params)
 
     def set_param(self, name, value, label):
-        self.pending[name] = value
         self.obs["fault_actions"].append({"t_sim_s": self.sim_t, "param": name, "value": value,
-                                          "phase": label, "confirmed": False})
+                                          "phase": label, "confirmed": False, "confirmed_t_sim_s": None})
         self.mav.mav.param_set_send(1, 1, name.encode(), value, 9)  # MAV_PARAM_TYPE_REAL32
 
     # --- the flight -------------------------------------------------------------------------
@@ -237,7 +301,12 @@ class Flight:
                 resend = self.wall() + 2.0
             return bool(acked)
 
-        self.wait(step, self.limits["ready_sim_s"], "the mission upload")
+        try:
+            self.wait(step, self.limits["ready_sim_s"], "the mission upload")
+        except RunFailure as failure:
+            if failure.code != "timeout":
+                raise
+            raise RunFailure("command_rejected", f"mission upload did not finish: {failure.detail}") from failure
         if acked[0] != 0:
             raise RunFailure("command_rejected", f"mission upload refused (MISSION_ACK type {acked[0]})")
 
@@ -251,7 +320,7 @@ class Flight:
             o["stop"], o["stop_detail"] = failure.code, failure.detail
         o["end_s"] = self.sim_t
         if self.truth is not None and self.pad is not None:
-            o["final"] = dict(self.position(), height_m=round(self.height(), 3))
+            o["final"] = dict(self.position(), height_m=self.height())
         return o
 
     def _run(self):
@@ -269,6 +338,7 @@ class Flight:
             return self.truth is not None and self.estimate is not None and self.mode is not None
 
         self.wait(telemetry, None, "the first telemetry")
+        self.telemetry_ready = True
         self.ground = self.truth[:3]
         dlat, dlon = shift_deg(self.mission["pad_north_m"], self.mission["pad_east_m"], self.ground[0])
         self.pad = (self.ground[0] + dlat, self.ground[1] + dlon)
@@ -289,6 +359,8 @@ class Flight:
         try:
             self.wait(armed_in_auto, limits["ready_sim_s"], "arming in AUTO")
         except RunFailure as failure:
+            if failure.code != "timeout":  # power loss, link loss and a stop signal keep their own cause
+                raise
             raise RunFailure("readiness_failed", f"not armed: {failure.detail}") from failure
 
         armed_at = self.sim_t
@@ -325,8 +397,11 @@ class Flight:
         self.wait(lambda: self.wall() >= settle, None, "the last telemetry")
 
 
-def open_mav(endpoint):
-    """Open the local UDP link with MAVLink 2. Never start SITL here."""
-    os.environ.setdefault("MAVLINK20", "1")
-    from .link import open_link
-    return open_link(endpoint)
+def open_mav(port):
+    """Open the receiver of the SITL link on 127.0.0.1:port, with MAVLink 2. Never start SITL here.
+
+    The caller holds the port reservation (lab.endpoint.Reservation) first. The socket is
+    exclusive: the open fails when any other socket has the port.
+    """
+    from .endpoint import open_exclusive
+    return open_exclusive(port)

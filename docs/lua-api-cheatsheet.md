@@ -24,7 +24,7 @@ Every name below was checked against the pinned source (`libraries/AP_Scripting/
 | `ahrs:get_hagl()` | height above ground, metres | `nil` when unknown. |
 | `ahrs:healthy()` | boolean | |
 | `ahrs:get_roll_rad()`, `ahrs:get_yaw_rad()` | radians | |
-| `baro:get_altitude()` | metres above the boot height | Raw barometer, so a baro fault shows here. |
+| `baro:get_altitude()` | metres above the boot height | From the barometer's calibrated pressure, with the active offset. A baro fault shows here. |
 | `gps:status(gps:primary_sensor())` | fix type number | 3 or more is a 3D fix. |
 | `gps:num_sats(instance)` | satellites | |
 | `rangefinder:has_data_orient(25)`, `rangefinder:distance_orient(25)` | boolean, metres | 25 is "pointing down". The default SITL vehicle has no rangefinder. |
@@ -50,7 +50,7 @@ Every name below was checked against the pinned source (`libraries/AP_Scripting/
 
 ## Commanding the vehicle
 
-These change what the aircraft does. The setpoint calls work only while the vehicle is in GUIDED mode (or in AUTO during a `NAV_SCRIPT_TIME` item), and each returns `false` when ArduPilot refuses it. A setpoint also times out: ArduPilot stops following a velocity target a few seconds after the last one arrived.
+These change what the aircraft does. The setpoint calls work only while ArduPilot treats the vehicle as guided: GUIDED mode, or AUTO during a guided item (`NAV_GUIDED_ENABLE`) or a `NAV_SCRIPT_TIME` item. Each call returns `false` when ArduPilot refuses it. Velocity targets time out: ArduPilot stops following a velocity target a few seconds after the last one arrived. A position target does not expire in that way.
 
 | Call | Meaning |
 |---|---|
@@ -60,7 +60,7 @@ These change what the aircraft does. The setpoint calls work only while the vehi
 | `vehicle:set_target_velocity_NED(vel)` | Velocity target, m/s, down positive. |
 | `vehicle:set_target_posvel_NED(pos, vel)` | Position with a feed-forward velocity. |
 | `vehicle:set_target_velaccel_NED(...)`, `vehicle:set_target_posvelaccel_NED(...)` | The same family with acceleration and yaw terms. |
-| `vehicle:set_land_descent_rate(rate)` | Descent rate for ArduPilot's own landing. |
+| `vehicle:set_land_descent_rate(rate)` | Not supported on Copter: the call exists, but it always returns `false` there. Only Plane implements it (VTOL landings, m/s). |
 | `vehicle:get_target_location()` | The target ArduPilot is flying to now. |
 
 Copter mode numbers: 0 STABILIZE, 3 AUTO, 4 GUIDED, 5 LOITER, 6 RTL, 9 LAND, 17 BRAKE.
@@ -78,7 +78,8 @@ Copter mode numbers: 0 STABILIZE, 3 AUTO, 4 GUIDED, 5 LOITER, 6 RTL, 9 LAND, 17 
 ## What the platform adds (proposed, D-050)
 
 - `param:get("SCR_USER1")` and `param:get("SCR_USER2")`: in a sweep, the pad centre's distance north and east of home, in metres. This is simulator truth.
-- A text message that starts with `PLL-ABORT` tells the sweep that your script chose to abort. The sweep counts that run as an abort.
+- A text message that starts with `PLL-ABORT`, sent after arming, tells the sweep that your script chose to abort. The run gets the class `abort` unless a crash or a time limit ranks first. The record keeps your abort text in `outcome.observed` in every case.
+- The sweep records a run for your controller only when your script took control: GUIDED mode while armed and airborne (proposed, D-052). A script that loads but never takes over is a baseline run.
 - The sweep scores the touchdown from simulator truth. It never reads anything your script reports about its own accuracy.
 
 ## Traps that cost people an afternoon
@@ -86,7 +87,7 @@ Copter mode numbers: 0 STABILIZE, 3 AUTO, 4 GUIDED, 5 LOITER, 6 RTL, 9 LAND, 17 
 - **Units.** `Location` altitude is in centimetres, and latitude and longitude are integers scaled by 1e7. NED vectors are in metres.
 - **Down is positive.** A positive `z` velocity target descends.
 - **Home is not the origin.** `set_target_pos_NED` uses the EKF origin. `get_relative_position_NED_home` uses home.
-- **`nil`.** A getter that returned a value last call can return `nil` this call, for example during a GPS loss. The sweep injects exactly that.
+- **`nil`.** A getter that returned a value last call can return `nil` this call. Check every result. The sweep switches the simulated GPS off for a few seconds in some runs. Whether a given getter then returns `nil` was not tested: the EKF can keep an estimate for a while without GPS.
 - **The estimate can be wrong.** During a GPS glitch or a frozen barometer, the autopilot's own position and height are off while the vehicle is somewhere else. The sweep scores where the vehicle really was.
 - **Mode changes can fail.** Check the return value, and check `vehicle:get_mode()` afterwards.
 - **A script error stops the script, not the vehicle.** Think about what the aircraft does if your script dies halfway down.

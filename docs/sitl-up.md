@@ -30,20 +30,22 @@ Run it inside the `landing-lab` container.
 - SERIAL0 is `udpclient:127.0.0.1:14550`. SITL sends to loopback only. MAVProxy listens with `udpin:127.0.0.1:14550`.
 - SERIAL1 and SERIAL2 are `none`. The SITL defaults would open TCP 5762 and 5763 on all interfaces.
 - The script wipes the parameters at start. Use `--no-wipe` to keep them.
-- The work directory is `$HOME/sitl-run`. SITL writes `eeprom.bin` and logs there, not in the source tree.
+- The work directory is `$HOME/sitl-run` (with `--port PORT`: `$HOME/sitl-run-PORT`). SITL writes `eeprom.bin` and logs there, not in the source tree. Only one SITL uses a work directory at a time: a second start with the same directory stops with an error, also through a link.
 
 ## Lua scripts, speed and a second simulator
 
 - `--lua DIR` switches Lua scripting on and loads the scripts in `DIR`. It adds `sitl/lua-scripting.parm` after `copter.parm` and makes `scripts` in the work directory a link to `DIR`. See `docs/lua-scripting.md`.
 - `--speedup N` runs the simulation N times faster (a whole number from 1 to 20, default 1).
-- `--port PORT` moves SERIAL0 to `udpclient:127.0.0.1:PORT` (default 14550). Each port other than 14550 has its own lock file, `sitl-up-PORT.lock`, so two simulators can run on two ports. Give MAVProxy or the runner the same port.
+- `--port PORT` moves SERIAL0 to `udpclient:127.0.0.1:PORT` (default 14550). Each port other than 14550 has its own lock file, `sitl-up-PORT.lock`, and its own default work directory, so two simulators can run on two ports. Give MAVProxy or the runner the same port.
+- `--instance N` (0 to 9) gives SITL an instance number. Instance N moves the other SITL ports, for example RC input on UDP 5501, by 10 times N. Give a second simulator on the same network its own number. This option was not tested against a live SITL.
+- A sweep or a test reserves its port before it listens (`sitl-endpoint-PORT.lock`, `docs/sweep.md`). The launcher refuses to start on a reserved port, unless the program that holds the reservation started it.
 - `--param-file FILE` adds a parameter defaults file after `copter.parm`. The sweep uses it for the wind of each run (`docs/sweep.md`).
 - With `--no-wipe` and without `--lua`, the launcher refuses to start while a `scripts` entry of an earlier Lua start is in the work directory. The kept parameters could load those scripts again.
 
 ## Optional UDP output
 
 Use `--udp-out 127.0.0.1:14551` to add SERIAL1 as `udpclient:127.0.0.1:14551`. The runner can then use `udpin:127.0.0.1:14551`.
-Only 127.0.0.1 and ports 1024 to 65535 are valid. The port must differ from 14550. This option was not tested against a live SITL.
+Only 127.0.0.1 and ports 1024 to 65535 are valid. The port must differ from the SERIAL0 port. The launcher locks it like a SERIAL0 port, so it cannot be the port of another simulator or of a sweep. This option was not tested against a live SITL.
 
 ## Known limits
 
@@ -54,6 +56,7 @@ Only 127.0.0.1 and ports 1024 to 65535 are valid. The port must differ from 1455
 - The script takes a lock (`flock`, file `$XDG_RUNTIME_DIR/sitl-up.lock`) for the whole run. A second start stops with an error.
   Use `SITL_LOCK_FILE` to change the lock file.
 - The script makes relative paths in `SITL_SRC_DIR` and `--workdir` absolute before it changes directory.
+- The script refuses a work directory or a lock file inside `lua/landing/`, also through a link. That folder is the owner's.
 - Dependencies for MAVProxy are in `requirements-m1.lock` (hash-locked, Python 3.12, `x86_64-manylinux_2_39`, wheels only).
   Install them later in a venv with `pip install --require-hashes --only-binary :all: -r requirements-m1.lock`.
   Regenerate the lock with the command in its header.

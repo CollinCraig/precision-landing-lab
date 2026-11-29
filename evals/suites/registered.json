@@ -1,0 +1,16 @@
+{
+ "format": "pll-suite-registry",
+ "format_version": 1,
+ "note": "A registered suite never changes. A change to seeds, ranges, scoring or the draw needs a new suite version and a new entry here. lab.sweep refuses a suite whose name and version are listed with other digests.",
+ "suites": [
+  {
+   "suite": "dev-sweep",
+   "version": 1,
+   "file": "dev-sweep-v1.json",
+   "file_sha256": "999ffcb7788a329b9d76b666ba93abb87bdb0ed101035dd78c83476834189d39",
+   "plan_sha256": "a613a0fa0f44973ea45ecee9f6dbb19edf42a1ca27586ccb04d7c03a27cc497e",
+   "seeds": 100,
+   "registered": "2026-11-29"
+  }
+ ]
+}

@@ -45,9 +45,29 @@ class SitlUpTests(unittest.TestCase):
     def env(self, **env):
         e = dict(os.environ, SITL_SRC_DIR=str(self.src), SITL_SRC_COMMIT=self.commit,
                  SITL_BIN_SHA256=self.sha, SITL_WORKDIR=str(self.workdir),
-                 SITL_LOCK_FILE=str(self.lock), REC=str(self.rec))
+                 SITL_LOCK_FILE=str(self.lock), REC=str(self.rec),
+                 # Every lock of these tests is in the temporary folder, never in the real runtime folder.
+                 SITL_ENDPOINT_LOCK_FILE=str(Path(self.tmp.name) / "lock" / "endpoint.lock"),
+                 XDG_RUNTIME_DIR=str(Path(self.tmp.name) / "runtime"))
+        e.pop("SITL_ENDPOINT_RESERVED", None)
+        e.pop("SITL_EXTRA_PROTECTED_DIR", None)
         e.update(env)
-        return e
+        return {key: value for key, value in e.items() if value is not None}
+
+    def hold(self, path, seconds="30"):
+        """A fake process that holds a lock file, as a running launcher or sweep does. Return when it holds it."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ready = Path(self.tmp.name) / f"ready-{path.name}"
+        holder = subprocess.Popen(["sh", "-c", 'exec 9>>"$0"; flock -n 9 || exit 1; touch "$1"; exec sleep "$2"',
+                                   str(path), str(ready), seconds])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.terminate)
+        deadline = time.time() + 5
+        while not ready.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(ready.exists(), "the fake lock holder did not start")
+        return holder
 
     def run_script(self, *args, cwd=None, **env):
         return subprocess.run([str(SCRIPT), *args], capture_output=True, text=True,
@@ -168,9 +188,100 @@ class SitlUpTests(unittest.TestCase):
         self.assertEqual(same.returncode, 2)
         self.assertIn("another sitl-up already runs", same.stderr)
         self.install_fake("exit 0\n")  # the first process keeps its open binary; new starts use this one
-        other = subprocess.run([str(SCRIPT), "--port", "14721"], env=dict(env, SITL_BIN_SHA256=self.sha),
-                               capture_output=True, text=True, timeout=30)
+        # B2: another port, but the same work directory as the running start: refused.
+        shared = subprocess.run([str(SCRIPT), "--port", "14721"], env=dict(env, SITL_BIN_SHA256=self.sha),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(shared.returncode, 2)
+        self.assertIn("already uses the work directory", shared.stderr)
+        # The same directory under another name (a link) meets the same lock.
+        alias = Path(self.tmp.name) / "alias-of-work"
+        alias.symlink_to(self.workdir)
+        linked = subprocess.run([str(SCRIPT), "--port", "14721", "--workdir", str(alias)],
+                                env=dict(env, SITL_BIN_SHA256=self.sha), capture_output=True, text=True, timeout=30)
+        self.assertEqual(linked.returncode, 2)
+        self.assertIn("already uses the work directory", linked.stderr)
+        other = subprocess.run([str(SCRIPT), "--port", "14721", "--workdir", str(Path(self.tmp.name) / "work-2")],
+                               env=dict(env, SITL_BIN_SHA256=self.sha), capture_output=True, text=True, timeout=30)
         self.assertEqual(other.returncode, 0, other.stderr)
+
+    def test_each_port_has_its_own_default_work_directory(self):
+        """B2: two ports no longer meet in one default work directory."""
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        lines = {}
+        for port in ("14550", "14720", "14721"):
+            r = self.run_script("--print", "--port", port, SITL_WORKDIR=None, HOME=str(home), SITL_LOCK_FILE=None)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines[port] = shlex.split(r.stdout.splitlines()[0])
+        self.assertEqual(lines, {"14550": ["cd", str(home / "sitl-run")], "14720": ["cd", str(home / "sitl-run-14720")],
+                                 "14721": ["cd", str(home / "sitl-run-14721")]})
+        r = self.run_script("--print", "--port", "14720", SITL_WORKDIR=str(self.workdir))
+        self.assertEqual(shlex.split(r.stdout.splitlines()[0]), ["cd", str(self.workdir)], "an explicit choice wins")
+
+    def test_a_reserved_port_admits_only_the_launcher_of_its_holder(self):
+        """B1: a sweep or test holds the port reservation. A launcher from anyone else stays out."""
+        self.record_fake()
+        endpoint = Path(self.tmp.name) / "lock" / "endpoint.lock"
+        # Nobody holds the reservation: a hand start works, a false claim does not.
+        self.assertEqual(self.run_script().returncode, 0)
+        r = self.run_script(SITL_ENDPOINT_RESERVED="1")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("nobody holds the reservation", r.stderr)
+        self.rec.unlink()
+        self.hold(endpoint)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("reserved by a running sweep or test", r.stderr)
+        self.assertFalse(self.rec.exists(), "SITL did not start")
+        r = self.run_script(SITL_ENDPOINT_RESERVED="1")  # the holder's own launcher
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.rec.exists())
+
+    def test_the_second_output_port_is_locked_like_a_first_port(self):
+        """B2: SERIAL1 of one SITL never sends to the port of another SITL or of a sweep."""
+        self.record_fake()
+        runtime = Path(self.tmp.name) / "runtime"
+        r = self.run_script("--udp-out", "127.0.0.1:14731")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((runtime / "sitl-up-14731.lock").exists())
+        holder = self.hold(runtime / "sitl-up-14731.lock")  # another launcher has SERIAL0 on 14731
+        r = self.run_script("--udp-out", "127.0.0.1:14731")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("belongs to another sitl-up", r.stderr)
+        holder.terminate()
+        holder.wait()
+        self.hold(runtime / "sitl-endpoint-14731.lock")      # a sweep reserved 14731
+        r = self.run_script("--udp-out", "127.0.0.1:14731")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("reserved by a running sweep or test", r.stderr)
+
+    def test_the_owners_folder_is_never_a_write_destination(self):
+        """S5, with a temporary stand-in for lua/landing: not as a work directory or a lock file, also not through a link."""
+        self.record_fake()
+        owner = Path(self.tmp.name) / "owner"
+        owner.mkdir()
+        (Path(self.tmp.name) / "alias").symlink_to(owner)
+        cases = ((["--workdir", str(owner / "run")], {}), (["--workdir", str(Path(self.tmp.name) / "alias" / "x" / "run")], {}),
+                 (["--workdir", str(owner)], {}), ([], {"SITL_LOCK_FILE": str(owner / "sitl-up.lock")}),
+                 ([], {"SITL_ENDPOINT_LOCK_FILE": str(Path(self.tmp.name) / "alias" / "e.lock")}))
+        for arguments, env in cases:
+            for mode in ([], ["--print"]):
+                r = self.run_script(*mode, *arguments, SITL_EXTRA_PROTECTED_DIR=str(owner), **env)
+                self.assertEqual(r.returncode, 2, (arguments, env))
+                self.assertIn("the owner's", r.stderr)
+        self.assertEqual(list(owner.iterdir()), [], "nothing was created in the owner's folder")
+        self.assertFalse(self.rec.exists())
+        self.assertIn('PROTECTED=("$REPO/lua/landing")', SCRIPT.read_text())
+
+    def test_instance_number(self):
+        """B2: a second SITL on one network gets its own instance, which moves the RC input port."""
+        r = self.run_script("--print", "--instance", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        command = shlex.split(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(command[command.index("--instance") + 1], "2")
+        self.assertNotIn("--instance", self.run_script("--print").stdout)
+        for bad in ("10", "-1", "x", "1;id"):
+            self.assertEqual(self.run_script("--print", "--instance", bad).returncode, 2, bad)
 
     def test_rejects_unknown_option(self):
         r = self.run_script("--print", "--bogus")

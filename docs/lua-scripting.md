@@ -36,7 +36,7 @@ The same check runs as a test. It starts SITL under the power supervisor, waits 
 LUA_RUN_SITL=1 python3 -m unittest tests.test_lua_scripting -v
 ```
 
-On WSL the command needs the same prefix as above plus `PYTHONPATH=~/m1-pkgs`. Set `LUA_SITL_PORT` to a free port when another simulator already uses 14550. Without `LUA_RUN_SITL=1`, only the static checks run: the landing folder holds nothing but its README, and the hello script uses no call except `gcs:send_text`.
+On WSL the command needs the same prefix as above plus `PYTHONPATH=~/m1-pkgs`. The test reserves its port before it listens and stops when the port is taken. Set `LUA_SITL_PORT` to a free port when another simulator already uses 14550. Without `LUA_RUN_SITL=1`, only the static checks run: the landing folder holds nothing but its README, and the hello script uses no call except `gcs:send_text`.
 
 Checked on 2026-11-29 on WSL2 (Ubuntu 22.04) with the pinned source and a local build: the test passed, with all three messages and no arming.
 
@@ -52,7 +52,7 @@ This is for the script that you wrote yourself. The folder can be `lua/landing` 
 6. Change your script. Then type `scripting restart` in MAVProxy. SITL loads the new script without a new start.
 7. Type `exit` in MAVProxy. Then stop SITL with Ctrl-C in the first terminal.
 
-When the script flies the way you want, measure it: `python3 -m lab.sweep --lua lua/landing` runs it over the 100 registered seeds with wind and faults (`docs/sweep.md`).
+When the script flies the way you want, measure it: `python3 -m lab.sweep --lua lua/landing` runs it over the 100 registered seeds with wind and faults (`docs/sweep.md`). The sweep copies your scripts once and flies the copies. It counts a run for your controller only when the script took control; a script that only loads is recorded as a baseline run.
 
 ## Things that go wrong
 

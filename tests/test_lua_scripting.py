@@ -58,6 +58,15 @@ class LandingFolderTests(unittest.TestCase):
             for name in ("set_target_", "set_mode", "arming:"):
                 self.assertNotIn(name, block)
 
+    def test_the_opt_in_sitl_test_reserves_its_port_before_it_binds(self):
+        """B1: no reusable `udpin` socket here either, and the reservation comes first."""
+        text = Path(__file__).read_text()
+        body = text[text.index("class HelloInSitlTests"):]
+        self.assertNotIn("mavlink_" + "connection", body)
+        self.assertNotIn("udp" + "in:", body)
+        self.assertLess(body.index("endpoint.Reservation(port)"), body.index("endpoint.open_exclusive(port)"))
+        self.assertLess(body.index("endpoint.open_exclusive(port)"), body.index("subprocess.Popen("))
+
     def test_the_parameter_file_enables_scripting(self):
         lines = [line.split() for line in (ROOT / "sitl" / "lua-scripting.parm").read_text().splitlines()
                  if line.strip() and not line.startswith("#")]
@@ -68,11 +77,14 @@ class LandingFolderTests(unittest.TestCase):
 class HelloInSitlTests(unittest.TestCase):
     def test_the_hello_script_loads_and_runs_in_sitl(self):
         """Start the pinned SITL under the power supervisor with lua/hello and wait for its third message."""
-        os.environ.setdefault("MAVLINK20", "1")
-        from pymavlink import mavutil
+        from lab import endpoint
         port = int(os.environ.get("LUA_SITL_PORT", "14550"))
         with tempfile.TemporaryDirectory() as tmp:
-            link = mavutil.mavlink_connection(f"udpin:127.0.0.1:{port}", source_system=255, source_component=190)
+            # Reserve the port first, then bind an exclusive receiver (lab/endpoint.py). A taken port
+            # fails here, before anything is read from it: set LUA_SITL_PORT to a free port.
+            reservation = endpoint.Reservation(port)
+            self.addCleanup(reservation.release)
+            link = endpoint.open_exclusive(port)
             self.addCleanup(link.close)
             time.sleep(0.5)
             self.assertIsNone(link.recv_match(blocking=False), "another SITL already sends to this port: set LUA_SITL_PORT")
@@ -81,7 +93,7 @@ class HelloInSitlTests(unittest.TestCase):
             supervisor = subprocess.Popen(
                 [sys.executable, "-m", "lab.supervise", "--", "scripts/sitl-up", "--lua", "lua/hello",
                  "--port", str(port), "--workdir", str(Path(tmp) / "sitl")],
-                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=reservation.child_env())
             texts, armed, modes = [], False, set()
             try:
                 deadline = time.monotonic() + 90
