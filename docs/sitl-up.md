@@ -30,12 +30,22 @@ Run it inside the `landing-lab` container.
 - SERIAL0 is `udpclient:127.0.0.1:14550`. SITL sends to loopback only. MAVProxy listens with `udpin:127.0.0.1:14550`.
 - SERIAL1 and SERIAL2 are `none`. The SITL defaults would open TCP 5762 and 5763 on all interfaces.
 - The script wipes the parameters at start. Use `--no-wipe` to keep them.
-- The work directory is `$HOME/sitl-run`. SITL writes `eeprom.bin` and logs there, not in the source tree.
+- The work directory is `$HOME/sitl-run` (with `--port PORT`: `$HOME/sitl-run-PORT`). SITL writes `eeprom.bin` and logs there, not in the source tree. Only one SITL uses a work directory at a time: a second start with the same directory stops with an error, also through a link.
+
+## Lua scripts, speed and a second simulator
+
+- `--lua DIR` switches Lua scripting on and loads the scripts in `DIR`. It adds `sitl/lua-scripting.parm` after `copter.parm` and makes `scripts` in the work directory a link to `DIR`. See `docs/lua-scripting.md`.
+- `--speedup N` runs the simulation N times faster (a whole number from 1 to 20, default 1).
+- `--port PORT` moves SERIAL0 to `udpclient:127.0.0.1:PORT` (default 14550). Each port other than 14550 has its own lock file, `sitl-up-PORT.lock`, and its own default work directory, so two simulators can run on two ports. Give MAVProxy or the runner the same port.
+- `--instance N` (0 to 9) gives SITL an instance number. Instance N moves the other SITL ports, for example RC input on UDP 5501, by 10 times N. Give a second simulator on the same network its own number: the launcher holds a lock for the number (`sitl-instance-NETWORK-N.lock`) and refuses a second start with a number that is in use on its network. This option was not tested against a live SITL.
+- A sweep or a test reserves its port and instance 0 before it listens (`sitl-endpoint-PORT.lock`, `docs/sweep.md`). The launcher refuses to start on a reserved port or with a reserved instance number, unless the program that holds the reservation started it. That program gives its launcher the token from its lock files in `SITL_ENDPOINT_RESERVED`; the variable alone, without the right token, admits nobody. Known limit (B2 in `docs/follow-ups.md`): a launcher that the holder started keeps no instance lock of its own, so when the holder releases its lock while that simulator still runs, the instance number looks free.
+- `--param-file FILE` adds a parameter defaults file after `copter.parm`. The sweep uses it for the wind of each run (`docs/sweep.md`).
+- With `--no-wipe` and without `--lua`, the launcher refuses to start while a `scripts` entry of an earlier Lua start is in the work directory. The kept parameters could load those scripts again.
 
 ## Optional UDP output
 
 Use `--udp-out 127.0.0.1:14551` to add SERIAL1 as `udpclient:127.0.0.1:14551`. The runner can then use `udpin:127.0.0.1:14551`.
-Only 127.0.0.1 and ports 1024 to 65535 are valid. The port must differ from 14550. This option was not tested against a live SITL.
+Only 127.0.0.1 and ports 1024 to 65535 are valid. The port must differ from the SERIAL0 port. The launcher locks it like a SERIAL0 port, so it cannot be the port of another simulator or of a sweep. This option was not tested against a live SITL.
 
 ## Known limits
 
@@ -44,9 +54,12 @@ Only 127.0.0.1 and ports 1024 to 65535 are valid. The port must differ from 1455
   The script cannot close it. Rely on the firewall: before the first flight, check that `ufw` shows "default deny (incoming)".
 - With the default options no TCP port is open (5760, 5762 and 5763 are not used). The distrobox container shares the host network.
 - The script takes a lock (`flock`, file `$XDG_RUNTIME_DIR/sitl-up.lock`) for the whole run. A second start stops with an error.
-  Use `SITL_LOCK_FILE` to change the lock file.
+  `SITL_LOCK_FILE` and `SITL_ENDPOINT_LOCK_FILE` add a lock file of your own. They do not replace the lock files of the port:
+  the launcher always holds those too, so a sweep with the default settings still finds a simulator that was started by hand.
 - The script makes relative paths in `SITL_SRC_DIR` and `--workdir` absolute before it changes directory.
+- The script refuses a work directory or any lock file inside `lua/landing/`, also through a link and also when the lock folder itself points there. That folder is the owner's.
 - Dependencies for MAVProxy are in `requirements-m1.lock` (hash-locked, Python 3.12, `x86_64-manylinux_2_39`, wheels only).
   Install them later in a venv with `pip install --require-hashes --only-binary :all: -r requirements-m1.lock`.
   Regenerate the lock with the command in its header.
 - The tests are in `tests/test_sitl_up.py`. They use a fake source tree and do not start SITL.
+- UDP 5501 is the RC input port of instance 0, whatever `--port` is. A second simulator on the same network needs `--instance N`; without it the launcher refuses the start.

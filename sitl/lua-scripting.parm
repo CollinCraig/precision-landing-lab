@@ -1,0 +1,5 @@
+# Lua scripting for SITL. scripts/sitl-up --lua DIR adds this file after copter.parm.
+# SCR_ENABLE 1 starts the scripting engine at boot (the default is 0).
+# SCR_HEAP_SIZE is the memory for all scripts, in bytes. The SITL default is 204800.
+SCR_ENABLE 1
+SCR_HEAP_SIZE 307200

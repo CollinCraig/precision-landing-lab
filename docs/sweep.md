@@ -1,0 +1,233 @@
+# The randomized SITL sweep and its plots
+
+One command flies 100 seeded runs in SITL, each with its own wind and, in most runs, one simulated sensor fault. A second command turns the results into a touchdown dispersion plot, a failure taxonomy and a table. The point is to measure a landing controller at scale. Numbered steps follow ASD-STE100 (D-047); the rest is plain English.
+
+**What it measures today.** Collin has not written his landing controller yet. Until he has, the sweep flies the **baseline**: ArduPilot's own AUTO mission (takeoff to 10 m, hold 3 s, LAND at the pad). Every record, table and plot title says "baseline" and "not the owner's controller". The platform holds no landing logic of its own: `lab/sweep_flight.py` uploads that mission, arms, switches faults on and off, and observes.
+
+**What it is not.** The suite `dev-sweep-v1` is a platform development suite. It is not the evaluation seed set and not a held-out set; Collin designs those (M4, plan v2 section 7). On WSL every run is an equipment check, never M1 evidence (D-046).
+
+## Run it
+
+1. Go to the repository folder.
+2. Check the power guard: `python3 -m lab.power`. It must show "AC online".
+3. Run the sweep: `python3 -m lab.sweep`. It prints one line for each run.
+4. Read the last lines. They show the count for each outcome class and the sweep folder.
+5. Make the plots: `python3 -m lab.sweep_plot <sweep folder>`.
+6. Open `plots/summary.md` and the two pictures in the sweep folder.
+
+On WSL the sweep command is:
+
+```sh
+SITL_BIN_SHA256="$(cat local/sitl-bin.sha256)" PYTHONPATH=~/m1-pkgs python3 -m lab.sweep
+```
+
+One run takes 12 to 13 s on the development PC, at ten times real speed. The full 100 runs took 21 minutes there. Useful options:
+
+| Option | Meaning |
+|---|---|
+| `--limit N` | Development subset: run only the first N seeds of the suite. The plan records the seeds left out. |
+| `--seed S` | Development subset: run only seed S (repeatable). The seed must be in the suite. |
+| `--lua DIR` | Copy the Lua scripts in DIR once and load the copies: the owner's controller. Without it, the baseline flies. |
+| `--port PORT` | UDP port of the SITL link (default 14550). The sweep reserves it first and refuses to start when it is taken. |
+| `--out DIR` | Sweep folder. It must not exist. Default: `runs/sweeps/<suite>-<baseline or scripts>-<UTC time>`. |
+| `--max-minutes M` | Wall-time budget of the whole sweep (default 110). |
+| `--suite FILE` | Another suite file. It must be registered (see "The suite file and pre-registration"). |
+| `--allow-unregistered` | Development only: run a suite that is not registered. Every record then says so. |
+| `--container IMAGE@sha256:...` | Name the pinned container image. The sweep cannot verify it, and the record says that. Without it, runs are equipment checks. |
+
+The sweep exits with status 0 when every planned seed ran and none failed for an infrastructure reason. Landing outcomes don't change the exit status: a sweep full of crashes is still a complete sweep.
+
+## What one run does
+
+Before the first run, the sweep reserves its UDP port, makes the sweep folder, copies the Lua scripts (with `--lua`) and writes `sweep-plan.json`. Then, for each seed, in order, it:
+
+- works out the wind and the fault from the seed and writes the boot parameters (wind, and `AUTO_OPTIONS`) to `conditions.parm`;
+- binds the port with a socket that no other program can share, and checks that nothing already sends MAVLink to it;
+- starts a fresh SITL through `python3 -m lab.supervise`, so the wall-power guard admits and watches every start. Each run has its own SITL work directory inside its run folder;
+- uploads the mission, waits for the pre-arm checks, switches to AUTO and arms;
+- during the descent, switches the fault on at its start time and off again after its duration, with MAVLink `PARAM_SET`;
+- records the true touchdown point from simulator truth (`SIM_STATE`), then waits for the disarm;
+- stops the simulator by signalling only the supervisor it started, reads the supervisor's exit status, and writes the run folder.
+
+The sweep stops, and starts no further simulator, when the port is busy, when the supervisor cannot confirm that its simulator stopped (exit status 5), or when wall power was refused or lost.
+
+**Three uses of simulator truth.** The sweep is not blind to truth, also not on the baseline:
+
+1. Mission setup: home and the pad position of the uploaded mission items come from the true start position.
+2. Fault timing: the fault schedule counts from the true start of the descent.
+3. Scoring: the touchdown point and the touchdown speed are true values.
+
+With `--lua`, the two `SCR_USER` values also give the script the true pad offset (see "With your own Lua controller").
+
+## The port: one reader, one simulator
+
+Two programs that listen on one UDP port take each other's telemetry, and the second one can command the first one's simulator. So the sweep takes three steps before it reads anything (`lab/endpoint.py`):
+
+1. It takes the reservation lock of the port (`sitl-endpoint-PORT.lock` in `$XDG_RUNTIME_DIR`). A second sweep or test on that port stops at once, with exit status 2. It makes no folder and opens no socket.
+2. It checks the launcher lock of the port. A simulator that already runs on the port keeps the sweep out, also when it is silent. The launcher always holds that lock, also when you start it with a lock file of its own (`SITL_LOCK_FILE`).
+3. It takes the lock of SITL instance 0 on its network (`sitl-instance-NETWORK-0.lock`). Every sweep starts instance 0, and the instance number fixes the RC input port (UDP 5501). So a second sweep on the same network stops here, with exit status 2, also when it uses another `--port`.
+4. It binds the port without `SO_REUSEADDR`. The bind fails when any other socket has the port, and no later socket can share it.
+
+While the reservation is held, the SITL launcher refuses to start on that port or with that instance number for anyone but the holder (`docs/sitl-up.md`). The holder writes a random token into its lock files and gives it to its own launcher; a launcher without that token stays out. The reservation lasts for the whole sweep.
+
+Known limit (B2 in `docs/follow-ups.md`): the instance lock does not last through a doubtful teardown. When the supervisor cannot confirm that the simulator stopped, the sweep stops and releases its locks, and the simulator that it started holds no instance lock of its own. A second sweep can then take instance 0 while the first simulator is still alive. After such a stop, check for a leftover `arducopter` before you start another sweep.
+
+To run two sweeps at the same time, give each one its own network namespace. The instance lock is for each network, so the two sweeps do not stop each other there. The port locks are for the whole computer, so the two sweeps still need two ports.
+
+Locks work only between programs that use the same lock folder. On a shared computer, also give each sweep its own network: run it in a private network namespace, or use a port that you know is free. Never share 127.0.0.1:14550 with another job.
+
+## Conditions and the SIM_ parameters behind them
+
+Every value comes from `random.Random(seed)`, drawn in a fixed order, so a seed always gives the same conditions. `tests/test_sweep.py` pins the values of three seeds.
+
+| Condition | Range in `dev-sweep-v1` | ArduPilot parameter | What the parameter does |
+|---|---|---|---|
+| Wind speed | 0 to 8 m/s | `SIM_WIND_SPD` | Mean wind speed. Set at boot. |
+| Wind direction | 0 to 360 degrees | `SIM_WIND_DIR` | Direction the wind comes from, true degrees. Set at boot. |
+| Gusts | 0 to 2 m/s | `SIM_WIND_TURB` | Random variation on top of the mean wind. Set at boot. |
+| Wind profile | fixed | `SIM_WIND_T 0`, `SIM_WIND_T_ALT 10` | Square-root profile: no wind at the ground, full wind at 10 m and above. |
+| Stale altitude | 20 % of seeds | `SIM_BARO_FREEZE`, `SIM_BAR2_FREEZE` | Both simulated barometers keep reporting their last height. |
+| GPS glitch | 20 % of seeds | `SIM_GPS1_GLTCH_X`, `SIM_GPS1_GLTCH_Y` | Adds a fixed offset to the GPS position, in degrees of latitude and longitude. The sweep converts 2 to 10 m in a random direction. |
+| GPS loss | 20 % of seeds | `SIM_GPS1_ENABLE` | 0 switches the simulated GPS off; 1 switches it on again. |
+| No fault | 40 % of seeds | none | Wind only. |
+
+A fault starts 0 to 8 s (simulation time) after the descent begins and lasts 2 to 10 s. The sweep sets and clears it with MAVLink `PARAM_SET` and records the time and the autopilot's confirmation of each change. `AUTO_OPTIONS 3` is also set at boot so that the baseline mission can arm and take off in AUTO without a throttle stick.
+
+Why the wind profile: with full wind at ground level, the simulated vehicle touched down but ArduPilot's landing detector never saw it settle, so every windy run ended as a timeout. The square-root profile is ArduPilot's default shape; the sweep only lowers its full-strength height from 60 m to 10 m so that the wind in the suite file is the wind at the hold height.
+
+In the 100 registered seeds the draw gives 33 runs without a fault, 24 with stale altitude, 21 with a GPS glitch and 22 with a GPS loss.
+
+## The suite file and pre-registration
+
+`evals/suites/dev-sweep-v1.json` holds the 100 seeds, every range above, the mission, the limits and the scoring thresholds. It is committed before the runs it describes.
+
+`evals/suites/registered.json` freezes it with two digests: the SHA-256 of the suite file, and a digest of the whole ordered list of every seed with its wind and fault. The second digest also freezes the code that draws the conditions. The sweep computes both before it runs.
+
+- A suite whose name and version are registered must match both digests. If the file or the draw changed, the sweep refuses to run. Make `dev-sweep-v2.json` and register it.
+- A suite that is not registered runs only with `--allow-unregistered`, and every record then says "not registered".
+- `sweep-plan.json` is written before the first flight. It holds the suite identity, the selected seeds, the option that selected them and the seeds of the suite that were left out. A one-seed run therefore cannot pass as the suite.
+- Every seed counts. A seed that didn't run is listed in `sweep-summary.json` under `not_run_seeds`.
+- The scoring code has a version too: the record format. Records of format 1 and format 2 are never counted in one table.
+- The plan asks for TOML suite files; this one is JSON because the WSL Python (3.10) has no TOML reader. The format can change with the next suite.
+
+## Bounded time
+
+- One run: at most 240 s of wall time and 180 s of simulated flight after arming; 120 simulated seconds to become ready; 60 s for the first telemetry after the start.
+- The whole sweep: `--max-minutes` (default 110). The sweep starts a run only when a full run still fits in the budget. Seeds that don't fit are listed as not run.
+- Ctrl-C stops the current run, stops its simulator, writes the summary and exits.
+
+## Results
+
+The sweep folder holds `sweep-plan.json` (written first), `sweep-summary.json` (written last), `lua-snapshot/` (the read-only copies of the scripts, only with `--lua`) and one folder for each run:
+
+| File | Content |
+|---|---|
+| `manifest.json`, `result.json`, `flight.tlog` | The run format of `docs/run-format-m1.md`, schema 1, unchanged. `plv check` reads them. |
+| `sweep-run.json` | The sweep record: format `pll-sweep-run`, version 2 (below). |
+| `conditions.parm` | The boot parameters of this run. |
+| `sitl.log` | Output of the supervisor and SITL. |
+| `sitl/` | The SITL work directory with the full dataflash log (`sitl/logs/*.BIN`, about 5 MB for each run). |
+| `aux.tlog` | Diagnostic MAVLink messages, as in other runs. |
+
+`sweep-run.json` fields: `run_id`, `seed`, `suite` (name, version, file hash, plan digest, registered or not), `arm` (`baseline` or `scripts`), `controller` (below), `evidence` (`equipment-check`, or the container image that the caller named), `conditions`, `boot_params`, `pad`, `outcome` (`class`, `detail`, `observed`), `fault_exposure`, `fault_in_flight_s`, `touchdown` (true north, east and radial error in metres, the estimate's radial error, the touchdown speed, all unrounded), `final`, `timeline_sim_s`, `max_height_m`, `fault_actions`, `events`, `modes`, `statustext`, `speedup`, `wall_s`, `schema1_success`, `cleanup_error`, `port_busy` and `teardown` (the supervisor's exit status).
+
+- `controller.kind` is `lua` only when scripts were supplied and the takeover rule matched in that run (GUIDED while armed and airborne). The rule shows the mode, not who asked for it (known limit B5, `docs/follow-ups.md`). Otherwise it is `baseline`, also when scripts were loaded. `controller.scripts_supplied` lists the copied script files with their SHA-256, and `controller.takeover` holds the evidence.
+- `fault_actions` has one entry for each parameter request, with its phase (`on` or `off`), the requested value, and whether its own reply arrived. One reply confirms one request, and only a reply with the requested value. A reply to the switch-off request never confirms the switch-on.
+- `fault_exposure` sums that up: `injected` is `confirmed`, `unconfirmed` (a request got no reply), `not_sent` (the flight ended before the fault time) or `after_flight` (the switch-on was sent or confirmed at or after the end of the flight). The flight ends at the touchdown, or at the disarm when no touchdown was seen. The sweep sends no switch-on after that. `complete` is true only when the switch-off was confirmed too and was sent before the flight ended.
+- `fault_in_flight_s` is the measured time that the vehicle flew with the confirmed fault: from the last switch-on reply to the first switch-off reply or the end of the flight, whichever came first. It is `null` when no fault was confirmed in flight. The confirmations in `fault_exposure` do not show this time.
+- Known limit (B3 in `docs/follow-ups.md`): these two fields do not prove the assigned duration. `complete` says that both replies arrived and that the switch-off was sent in flight. A switch-on reply that arrives late still counts, so a 3 s fault can be `complete` with 0.2 s between its two confirmations. When the switch-off reply is missing, `fault_in_flight_s` runs to the end of the flight, but the real clearing time is unknown: read that value as an upper bound, not as a measurement.
+
+Format 1 records (the sweeps of 2026-11-29 before this change) have no `fault_exposure` and no takeover evidence. The plotter still reads them and says what they cannot show.
+
+Schema 1 has no fields for conditions or landing error, and its rules say that new evidence needs a new schema, not extra fields. So the sweep leaves schema 1 alone and writes its own versioned record beside it (D-051). In `result.json`, `success` is true only for `landed_on_pad`. Schema 1 also has no failure code for a flight outcome, so `timeout` maps to `timeout`, `not_armed` to `readiness_failed`, an infrastructure failure to its own code, and every other class to `mission_exception` with the class named in the detail. `sweep-run.json` is the record to read. Result format v2 (D-049) is the place to merge the two.
+
+## Outcome classes
+
+Each run gets exactly one class. The first rule that matches wins.
+
+| Class | Rule |
+|---|---|
+| `infrastructure` | The run could not be flown or observed: no link, a busy port, missing startup telemetry, a refused mission upload, power refused or lost, SITL stopped, an unconfirmed cleanup, a stop signal, a runner error. Left out of the rates, always listed. |
+| `not_armed` | The vehicle never armed inside the ready limit. |
+| `crash` | ArduPilot reported a crash (`Crash: ...`) after arming, or the true touchdown speed was above 2.0 m/s. |
+| `timeout` | A time limit ended the run before the disarm. |
+| `abort` | The controller declared an abort after arming: a text message that starts with `PLL-ABORT`. |
+| `failsafe` | A fault triggered an ArduPilot failsafe after arming: a message that starts as ArduPilot's failsafe messages do (for example `EKF Failsafe`, `EKF variance`, `Radio Failsafe`), or, for a baseline run, a mode change out of AUTO. |
+| `no_touchdown` | The vehicle disarmed, but the tracker saw no touchdown. |
+| `landed_off_pad` | It landed and disarmed, and the true touchdown point is more than 0.25 m from the pad centre. |
+| `landed_on_pad` | It landed and disarmed within 0.25 m. |
+
+The class is one label, so a higher rule can cover a lower one: a timeout ranks before an abort, a failsafe and the landing place. `outcome.observed` therefore keeps each observation on its own: a crash text, an abort text, a failsafe, whether the vehicle disarmed, and whether the touchdown was on or off the pad.
+
+Only text messages after arming count, and only in ArduPilot's own shapes. A pre-arm warning, a "cleared" notice, or a script text that only holds the word "failsafe" does not classify a run. The record keeps these events in `events`, apart from the display list `statustext` (which stops at 300 texts).
+
+The touchdown is the first truth sample below 0.10 m after the vehicle was airborne (1 m above the ground). It does not need the full climb: a vehicle that rises 3 m and falls is scored. Touchdown speed is the fastest true descent rate in the 0.5 s before it. The classifier compares unrounded values: 0.2504 m is off the pad, and exactly 0.25 m is on it. The 0.25 m radius is the success threshold in `docs/architecture.md`; the 2.0 m/s crash speed is a platform guess. Both are in the suite file.
+
+## The plots
+
+`python3 -m lab.sweep_plot <sweep folder>` writes into `<sweep folder>/plots/`:
+
+- `touchdown-dispersion.png` and `.svg`: every true touchdown point relative to the pad centre, coloured and shaped by fault, with the pad circle and two CEP circles. When some touchdowns are far from the pad, a second panel shows the area near the pad and says how many points are outside it.
+- `failure-taxonomy.png` and `.svg`: the number of runs in each outcome class, split by fault.
+- `summary.md` and `runs.csv`: the same numbers as text, with one row for every run. Each CSV row also carries the suite and its hash, the controller attribution, the evidence designation and the synthetic marker, so a row that leaves the folder still says what it is.
+
+**The plotter checks the folder first.** It compares the records with `sweep-plan.json` and `sweep-summary.json` and stops, with exit status 2 and no output, when:
+
+- a run that the sweep reported has no record (a deleted failed run would raise the rate);
+- two records have the same seed, a record is not in its own run folder, or a record is outside the plan;
+- the records differ in suite (name, version or file hash), pad, supplied scripts or record format;
+- the summary disagrees with the records. The plotter counts the outcome classes again from the records and compares them with the counts of the summary. It also compares the seed, the run ID and the class of every reported run with its record. A record that was replaced under the same seed and run ID does not pass;
+- a seed is both a reported run (or a record) and a seed that the sweep listed as not run, or a record is not in the summary;
+- a format 2 record has another arm, other script hashes or another plan digest than `sweep-plan.json`;
+- the folder has no plan and no summary;
+- an output file would go into `lua/landing/` (the output folder, or one file name in it that is a link).
+
+Known limit (B6 in `docs/follow-ups.md`): two things still pass. The plotter does not compare the list of not-run seeds with the plan, so a seed that the plan never held, or the same seed twice, is accepted there. And a format 2 folder passes without plan identity: with a summary and no plan, or with the plan digest absent from both the plan and the records.
+
+Seeds that the sweep itself listed as not run make the output "PARTIAL: n of m planned runs have a record". A sweep that died before its summary plots only with `--partial`, with the same label. A development subset is labelled with its share of the suite.
+
+**Faults.** A format 2 run is in a fault column only when `fault_exposure.injected` is `confirmed`. A run whose assigned fault was not confirmed is in the column "assigned, not confirmed injected". `summary.md` adds a table for each fault: runs assigned, confirmed injected, and whole duration confirmed. Compare faults only over the confirmed runs. The column "whole duration confirmed" claims more than the record shows: it counts runs with both replies, not runs in which the fault lasted its assigned time (known limit B3).
+
+**Controller.** The title says "Lua controller" only when a script took control in every run. Loaded scripts without a takeover give "Baseline: ArduPilot AUTO mission with Lua scripts supplied; no script took control (not a controller result)". A sweep in which only some runs show a takeover is titled "MIXED" with the count. Two known limits (B5): "took control" means that the takeover rule matched, and the rule cannot tell a script from a ground station that asked for GUIDED. And format 1 records hold no takeover evidence, so for a format 1 sweep with scripts the words "no script took control" are not backed by the records: the takeover is unknown.
+
+Definitions: **CEP50** and **CEP95** are the estimated 50th and 95th percentile of the radial touchdown error around the pad centre. They are plain percentiles with linear interpolation; no distribution is assumed, and with few runs the interpolated radius need not enclose exactly that share of the points. They use the unrounded coordinates of the records. They include every run that touched down, whatever its class, and the table says how many runs did not. The on-pad rate comes with a 95 % Wilson interval. The tables need only Python; the pictures need matplotlib, which is in `requirements-m1.lock`.
+
+Unit tests use synthetic fixture data only. Those records carry `"synthetic": true`, and the plotter then writes "SYNTHETIC FIXTURE DATA" on every output and in every CSV row.
+
+## First baseline sweep (2026-11-29, equipment check)
+
+The first full run of `dev-sweep-v1` flew the baseline on WSL2 with a local SITL build, so it is an equipment check and not evidence (D-046). All 100 seeds ran in 21 minutes.
+
+| Outcome | Runs | Notes |
+|---|---|---|
+| landed on pad | 86 | 95 % Wilson interval of the rate: 0.78 to 0.91 |
+| landed off pad | 7 | 0.26 to 1.9 m from the centre |
+| failsafe | 6 | All six had a GPS loss. ArduPilot's EKF failsafe took over and the vehicle came down 8 to 21 m from the pad. |
+| timeout | 1 | A GPS glitch run that touched down 2.2 m away and did not disarm inside the limit. |
+
+CEP50 was 0.12 m and CEP95 was 8.2 m: the six failsafe landings set the tail. No run crashed, and none failed for an infrastructure reason. These numbers describe ArduPilot's own LAND under this suite. They are not a result for the owner's controller, and repeats of a seed differ by a few centimetres.
+
+These are format 1 records, so the plotter shows their faults as "assigned", not as confirmed. A separate check of the 67 runs with a fault read each run's dataflash log (`sitl/logs/*.BIN`), where the autopilot itself records every parameter change: all 67 logs hold the switch-on value and then the switch-off value of every fault parameter, at the recorded times. The stricter plotter still reproduces the same counts and CEP values from the saved records, and rejects none of them.
+
+## With your own Lua controller
+
+`python3 -m lab.sweep --lua lua/landing` copies your scripts once into `lua-snapshot/` in the sweep folder, records the SHA-256 of each copy, and loads the copies into every run. An edit to your script during a sweep therefore does not change that sweep, and the simulator has no path back to your files. The sweep refuses an empty folder; it never falls back to the baseline silently.
+
+**A loaded script is not yet a controller result.** A run is recorded as `lua` only when your script took control: the vehicle was in GUIDED mode while armed and airborne, that is after the takeoff and before the touchdown. GUIDED on the ground after the landing does not count. The sweep itself never asks for GUIDED, and ArduPilot's failsafes do not select it, so the sweep takes that mode as the sign that a script acted. It is not proof. The record does not show who asked for GUIDED, and a ground station on the link can ask for it too (known limit B5, `docs/follow-ups.md`). A script that only prints, that fails to load (`Lua:` errors are in `controller.lua_errors`) or that stops before it takes over leaves the run a `baseline` run, and every table and plot says so. This takeover rule is a proposal (D-052): if your design takes control in another way, say so and the rule changes.
+
+- The mission is the same as the baseline's, including ArduPilot's LAND as its last item. When and how your script takes over is your design.
+- `SCR_USER1` and `SCR_USER2` hold the pad centre's distance north and east of home in metres (20 and 10 in this suite).
+- Start a text message with `PLL-ABORT` to declare an abort. The run gets the class `abort` unless a crash or a time limit ranks first; `outcome.observed.abort` holds your text in every case.
+- After a takeover, a mode change by your script does not count as a failsafe. Before it, the baseline rule applies.
+
+These conventions are proposals (D-050, D-052). `lua/landing/README.md` and `docs/lua-api-cheatsheet.md` have the rest.
+
+## Limits
+
+- Runs are not bit-exact. Faults are switched over MAVLink, so their timing moves by a few hundredths of a simulated second between repeats of the same seed. The conditions are exact; the trajectory is close.
+- The wind model, the sensor faults and the vehicle are ArduPilot's SITL models. Nothing here says how a real aircraft behaves.
+- The baseline lands under ArduPilot's own position controller with a noise-free simulated GPS, so its touchdown error is small whenever the GPS works. That is a property of the baseline, not a target the platform sets.
+- One simulator at a time for each port, and one sweep at a time for each network. Two sweeps on one computer need two ports and two network namespaces: the simulator's other ports (for example RC input on UDP 5501) belong to the instance number, and every sweep uses instance 0. A second sweep on the same network is refused (see "The port"). The launcher option `--instance N` moves those ports (`docs/sitl-up.md`), but the sweep does not use it yet.
+- The copies in `lua-snapshot/` are read-only. To delete an old sweep folder, first run `chmod -R u+w` on it.
+- A full sweep keeps about 500 MB of dataflash logs. Move old sweep folders away when they are no longer needed.
+- Four blockers of the last review are still open and are listed in `docs/follow-ups.md` under "Known limits": the instance lock after a doubtful teardown (B2), fault duration claims (B3), takeover attribution (B5) and two gaps in the plotter's folder check (B6). The review of this work ended with changes requested.

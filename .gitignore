@@ -12,5 +12,9 @@ runs/
 __pycache__/
 target/
 
+# The owner's Lua controller belongs to his own repository (lua/landing/README.md)
+lua/landing/*
+!lua/landing/README.md
+
 # Local-only notes and raw host inventory (never published)
 local/

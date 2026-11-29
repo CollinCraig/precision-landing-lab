@@ -1,13 +1,34 @@
 """Text checks for the learner files: role rules, exercise text, hint levels and sentence length."""
+import os
 import re
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "pilot-template"
 # Platform pages with numbered setup, run and check procedures (D-047). Their prose is plain English.
 STE_PAGES = ("README.md", "docs/sitl-up.md", "docs/setup-wsl.md", "docs/export-flight.md",
-             "docs/learning/mastery-gate.md")
+             "docs/learning/mastery-gate.md", "docs/lua-scripting.md", "docs/sweep.md")
+# The owner's folder. No test opens, lists or checks a file in it: the walker below never enters it.
+OWNER_FOLDER = ("lua", "landing")
+SKIP_FOLDERS = {".git", "node_modules", "target", "local", "runs", "__pycache__"}
+
+
+def markdown_pages(root=ROOT, skip=SKIP_FOLDERS, owner=OWNER_FOLDER):
+    """Return every Markdown page below root, sorted, without the skipped folders.
+
+    The walk drops the owner's folder (lua/landing) from the list of folders before it goes down, so
+    that folder is never listed and no file in it is opened or checked. Its name in the listing of
+    lua/ is all that the walk sees."""
+    root = Path(root)
+    pages = []
+    for folder, names, files in os.walk(root):
+        parts = Path(folder).relative_to(root).parts
+        names[:] = sorted(name for name in names if name not in skip and parts + (name,) != tuple(owner))
+        pages += [Path(folder) / name for name in files if name.endswith(".md")]
+    return sorted(pages)
 
 
 def read(path):
@@ -175,8 +196,7 @@ class LearnerTextTests(unittest.TestCase):
 
     def test_every_sitl_start_instruction_uses_the_power_supervisor(self):
         """Every page and the launcher usage text start SITL only through lab.supervise (D-008, A4)."""
-        skip = {".git", "node_modules", "target", "local", "runs", "__pycache__"}
-        pages = [p for p in ROOT.rglob("*.md") if not skip & set(p.relative_to(ROOT).parts)]
+        pages = markdown_pages()
         self.assertIn(ROOT / "README.md", pages)
         self.assertIn(TEMPLATE / "SESSION-1.md", pages)
         problems = [f"{page.relative_to(ROOT)}:{line}: {command}" for page in pages
@@ -205,6 +225,38 @@ class LearnerTextTests(unittest.TestCase):
         for text in allowed:
             self.assertEqual(unsupervised_sitl_starts(text), [], text)
         self.assertTrue(unsupervised_sitl_starts("Usage: scripts/sitl-up [options]", markdown=False))
+
+    def test_the_page_walk_never_enters_the_owner_folder(self):
+        """The owner's folder (lua/landing) is not read: the walk yields no path in it and never lists it.
+        The stand-in tree is a temporary one. The check on the real clone looks only at the paths."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for page in ("README.md", "docs/a.md", "lua/hello/README.md", "lua/landing/README.md",
+                         "lua/landing/notes/deep.md", "other/lua/landing/kept.md", "runs/skipped.md"):
+                (root / page).parent.mkdir(parents=True, exist_ok=True)
+                (root / page).write_text("# page")
+            listed, real_scandir = [], os.scandir
+
+            def scandir(path="."):
+                listed.append(Path(path))
+                return real_scandir(path)
+
+            with mock.patch("os.scandir", scandir):
+                pages = markdown_pages(root)
+            self.assertEqual([str(p.relative_to(root)) for p in pages],
+                             ["README.md", "docs/a.md", "lua/hello/README.md", "other/lua/landing/kept.md"])
+            self.assertIn(root / "lua", listed)  # the walk did run through the patched listing
+            for path in listed:
+                self.assertNotEqual(path.relative_to(root).parts[:2], OWNER_FOLDER, path)
+        for path in markdown_pages():
+            self.assertNotEqual(path.relative_to(ROOT).parts[:2], OWNER_FOLDER, path)
+        for page in STE_PAGES:
+            self.assertNotEqual(Path(page).parts[:2], OWNER_FOLDER, page)
+
+    def test_these_suites_build_no_path_into_the_owner_folder(self):
+        """The two suites that once read the README of the owner's folder join nothing to that folder."""
+        for name in ("test_learner_text.py", "test_lua_scripting.py"):
+            self.assertNotRegex(Path(__file__).with_name(name).read_text(), r"LANDING\s*/", name)
 
     def test_the_ste_check_covers_steps_and_safety_rules_only(self):
         long = "Start the supervisor in the first terminal and keep that terminal open while the simulator runs for the whole session today."

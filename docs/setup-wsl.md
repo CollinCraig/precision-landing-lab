@@ -81,7 +81,7 @@ python3 -m lab.power      # must show "AC online (Windows host: AC online, ...)"
 ```sh
 PLV="$PWD/validator/target/debug/plv" python3 -m unittest tests.test_runner tests.test_sitl_up \
     tests.test_export_tlog tests.test_m1_infrastructure tests.test_pilot_api tests.test_learn_cli \
-    tests.test_step_checks tests.test_learner_text
+    tests.test_step_checks tests.test_learner_text tests.test_sweep tests.test_sweep_plot tests.test_lua_scripting
 python3 -m unittest discover -s tests -p test_power.py
 node --test viewer/tests/*.test.js
 cargo test --locked --manifest-path validator/Cargo.toml
