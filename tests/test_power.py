@@ -8,10 +8,193 @@ import time
 import unittest
 from unittest.mock import Mock, call, patch
 
+import shutil
+
 from lab.link import RunFailure
-from lab.power import ACState, WallPowerGuard, read_ac
+from lab import power
+from lab.power import ACState, WallPowerGuard, WindowsHostPower, parse_host_line, read_ac
 from lab.run import main, run, stop_child
 from test_runner import Fake, metadata, packet, RECEIVE_TWO, SUCCESS
+
+
+def helper(*lines, then="repeat", period=0.02):
+    """A stand-in for the PowerShell helper: print `lines`, then repeat the last, go silent, or exit."""
+    code = (f"import time\nlines = {list(lines)!r}\n"
+            f"for line in lines:\n    print(line, flush=True)\n    time.sleep({period})\n")
+    if then == "repeat":
+        code += f"while True:\n    print(lines[-1], flush=True)\n    time.sleep({period})\n"
+    elif then == "silent":
+        code += "time.sleep(60)\n"
+    return [sys.executable, "-u", "-c", code]
+
+
+DESKTOP = "power 1 128"  # AC online, no system battery
+LAPTOP_AC = "power 1 8"  # AC online, battery charging
+LAPTOP_BATTERY = "power 0 1"  # AC offline: the laptop runs on its battery
+UNKNOWN = "power 255 255"
+
+
+class WindowsHostPowerTests(unittest.TestCase):
+    """WSL shows no power supply. The guard reads the Windows host instead (no physical unplug needed:
+    the helper stand-in prints the same lines that GetSystemPowerStatus produces on each kind of host)."""
+
+    def host(self, command, **kwargs):
+        source = WindowsHostPower(command, **kwargs)
+        self.addCleanup(source.close)
+        return source
+
+    def test_parse_host_line(self):
+        cases = ((b"power 1 128\r\n", ACState.ONLINE, "no system battery"), (b"power 1 8\n", ACState.ONLINE, "battery present"),
+                 (b"power 0 1\n", ACState.OFFLINE, "battery present"), (b"power 255 255\n", ACState.UNKNOWN, "battery status unknown"),
+                 (b"power error\n", ACState.UNKNOWN, None), (b"power 1\n", ACState.UNKNOWN, None),
+                 (b"power -1 128\n", ACState.UNKNOWN, None), (b"power 1 1280\n", ACState.UNKNOWN, None),
+                 (b"\xff\n", ACState.UNKNOWN, None), (b"", ACState.UNKNOWN, None))
+        for line, state, text in cases:
+            with self.subTest(line=line):
+                got, got_text = parse_host_line(line)
+                self.assertIs(got, state)
+                if text:
+                    self.assertEqual(got_text, text)
+
+    def test_desktop_without_battery_passes(self):
+        guard = WallPowerGuard(self.host(helper(DESKTOP)))
+        for phase in ("before_connect", "before_launch", "poll", "poll"):
+            guard(phase, None)
+        self.assertIn("no system battery", guard.source.detail)
+
+    def test_laptop_on_ac_passes(self):
+        for line in (LAPTOP_AC, "power 1 1"):
+            with self.subTest(line=line):
+                guard = WallPowerGuard(self.host(helper(line)))
+                guard("before_connect", None)
+                guard("poll", object())
+
+    def test_laptop_on_battery_blocks(self):
+        guard = WallPowerGuard(self.host(helper(LAPTOP_BATTERY)))
+        with self.assertRaises(RunFailure) as caught:
+            guard("before_connect", None)
+        self.assertEqual(caught.exception.code, "ac_unavailable")
+        self.assertIn("AC source is offline", caught.exception.detail)
+        self.assertIn("Windows host: AC offline, battery present", caught.exception.detail)
+
+    def test_unknown_power_blocks_with_and_without_the_old_opt_in(self):
+        for env in ({}, {"LAB_POWER_DESKTOP": "1"}):  # the variable no longer exists: it changes nothing
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                guard = WallPowerGuard(self.host(helper(UNKNOWN)))
+                with self.assertRaises(RunFailure) as caught:
+                    guard("before_connect", None)
+                self.assertEqual(caught.exception.code, "ac_unavailable")
+                self.assertIn("unknown", caught.exception.detail)
+        with patch.dict(os.environ, {"LAB_POWER_DESKTOP": "1"}), patch("lab.power.under_wsl", return_value=False), \
+                patch("lab.power.read_ac", return_value=ACState.UNKNOWN):
+            with self.assertRaises(RunFailure):  # native Linux with no supply: unknown, still blocked
+                WallPowerGuard(lambda: power.read_ac())("before_connect", None)
+
+    def test_unplug_during_a_run_is_ac_lost(self):
+        guard = WallPowerGuard(self.host(helper(*[LAPTOP_AC] * 10, LAPTOP_BATTERY)))
+        guard("before_connect", None)
+        deadline = time.monotonic() + 3
+        with self.assertRaises(RunFailure) as caught:
+            while time.monotonic() < deadline:
+                guard("poll", object())
+                time.sleep(0.01)
+        self.assertEqual(caught.exception.code, "ac_lost")
+        self.assertIn("offline at poll", caught.exception.detail)
+
+    def test_lost_host_readings_fail(self):
+        cases = (("helper ended", helper(DESKTOP, then="exit"), "stopped"),
+                 ("helper silent", helper(DESKTOP, then="silent"), "older than"))
+        for name, command, text in cases:
+            with self.subTest(name):
+                guard = WallPowerGuard(self.host(command, max_age=0.3))
+                guard("before_connect", None)
+                deadline = time.monotonic() + 3
+                with self.assertRaises(RunFailure) as caught:
+                    while time.monotonic() < deadline:
+                        guard("poll", object())
+                        time.sleep(0.02)
+                self.assertEqual(caught.exception.code, "ac_lost")
+                self.assertIn(text, caught.exception.detail)
+
+    def test_no_first_reading_blocks(self):
+        cases = (("cannot start", ["/nonexistent/powershell.exe"], "cannot start"),
+                 ("no output", [sys.executable, "-c", "import time; time.sleep(60)"], "no Windows host power reading"),
+                 ("garbage", helper("hello"), "unknown"))
+        for name, command, text in cases:
+            with self.subTest(name):
+                start = time.monotonic()
+                guard = WallPowerGuard(self.host(command, start_timeout=0.5))
+                with self.assertRaises(RunFailure) as caught:
+                    guard("before_connect", None)
+                self.assertLess(time.monotonic() - start, 2)
+                self.assertEqual(caught.exception.code, "ac_unavailable")
+                self.assertIn(text, caught.exception.detail)
+
+    def test_close_stops_the_helper(self):
+        source = self.host(helper(DESKTOP))
+        self.assertIs(source(), ACState.ONLINE)
+        process = source.process
+        source.close()
+        self.assertIsNotNone(process.poll())
+        self.assertIs(source(), ACState.UNKNOWN)  # a closed reader never reports wall power
+
+    def test_default_source(self):
+        with tempfile.TemporaryDirectory() as root:
+            release = Path(root) / "osrelease"
+            for text, expected in (("6.18.58.1-microsoft-standard-WSL2\n", True), ("4.4.0-19041-Microsoft\n", True),
+                                   ("6.8.0-49-generic\n", False)):
+                release.write_text(text)
+                self.assertIs(power.under_wsl(release), expected, text)
+            self.assertFalse(power.under_wsl(Path(root) / "missing"))
+        with patch("lab.power.under_wsl", return_value=True):
+            source = power.default_source()
+            self.addCleanup(source.close)
+            self.assertIsInstance(source, WindowsHostPower)
+            self.assertIsNone(source.process)  # nothing starts before the first check
+        with patch("lab.power.under_wsl", return_value=False):
+            self.assertIs(power.default_source(), read_ac)
+            self.assertIs(WallPowerGuard().source, read_ac)
+
+    def test_run_refuses_on_battery_and_stops_on_unplug(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = self.host(helper(LAPTOP_BATTERY))
+            self.assertIs(source(), ACState.OFFLINE)  # start the helper before Popen is patched below
+            with patch("lab.run.subprocess.Popen") as launch:
+                factory = Mock()
+                _, result = run(root, metadata("battery"), ["unused"], factory=factory, guard=WallPowerGuard(source))
+                factory.assert_not_called()
+                launch.assert_not_called()
+            self.assertEqual(result["failure_reason"]["code"], "ac_unavailable")
+            self.assertIsNotNone(source.process.poll())  # run() closed the guard and its helper
+
+            source = self.host(helper(*[LAPTOP_AC] * 25, LAPTOP_BATTERY))
+            fake = Fake()
+            start = time.monotonic()
+            _, result = run(root, metadata("unplug"), [sys.executable, "-c", "import time; time.sleep(30)"],
+                            factory=lambda _: fake, guard=WallPowerGuard(source), timeout=10)
+            self.assertLess(time.monotonic() - start, 4)
+            self.assertIn("AC source is offline at poll", result["failure_reason"]["detail"])
+            self.assertTrue(fake.closed)
+            self.assertIsNotNone(source.process.poll())
+
+    def test_cli_check(self):
+        for state, code in ((ACState.ONLINE, 0), (ACState.OFFLINE, 1), (ACState.UNKNOWN, 1)):
+            with self.subTest(state=state), patch("lab.power.default_source", return_value=lambda: state), \
+                    patch("builtins.print") as shown:
+                self.assertEqual(power.main(), code)
+                self.assertIn(state.value, shown.call_args.args[0])
+
+    @unittest.skipUnless(power.under_wsl() and any(shutil.which(p) or os.path.exists(p) for p in power.POWERSHELL),
+                         "needs WSL with Windows interop")
+    def test_real_windows_host_reading(self):
+        source = self.host(None)
+        state = source()
+        print(f"\n  real host: {source.detail}", file=sys.stderr)
+        self.assertIn(state, (ACState.ONLINE, ACState.OFFLINE))  # a WSL host always knows its AC line
+        process = source.process
+        source.close()
+        self.assertIsNotNone(process.poll())
 
 
 class PowerTests(unittest.TestCase):

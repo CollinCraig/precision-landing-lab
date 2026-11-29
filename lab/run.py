@@ -252,6 +252,12 @@ def run(root, metadata, command, *, endpoint="udpin:127.0.0.1:14550",
                         failure = failure or RunFailure("runner_error", f"Child pipe cleanup: {exc}")
             if selector is not None:
                 selector.close()
+            close_guard = getattr(guard, "close", None)
+            if close_guard is not None:
+                try:
+                    close_guard()  # stops a power reader helper (WSL)
+                except Exception as exc:
+                    failure = failure or RunFailure("runner_error", f"Guard close: {exc}")
             if transport is not None:
                 try:
                     transport.close()

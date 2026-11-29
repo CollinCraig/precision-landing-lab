@@ -73,12 +73,23 @@ out. The lazy pymavlink default supports only explicit 127.0.0.1 UDP endpoints;
 TCP retry behavior is deliberately excluded. No dependency is installed.
 
 The default live path and CLI use `WallPowerGuard` from `lab.power`.
-The guard reads `/sys/class/power_supply` at each checkpoint. Only supplies
-with type `Mains` qualify. At least one supply must report `online=1`.
-Missing, unreadable, malformed or oversized attributes cause unknown status.
-Battery status does not prove wall power. Other supply types do not qualify.
-The source reads at most 128 entries and 64 bytes per attribute.
-Reads use local sysfs files. No external commands or system changes occur.
+On native Linux the guard reads `/sys/class/power_supply` at each checkpoint.
+Only supplies with type `Mains` qualify. At least one supply must report
+`online=1`. Missing, unreadable, malformed or oversized attributes cause
+unknown status. Battery status does not prove wall power. Other supply types
+do not qualify. The source reads at most 128 entries and 64 bytes per
+attribute. Reads use local sysfs files. No external commands or system changes occur.
+
+Under WSL (the kernel release names Microsoft) the Linux side shows no power
+supply, and a laptop battery stays hidden. The guard reads the Windows host
+instead: one read-only `powershell.exe` helper calls `GetSystemPowerStatus`
+every 0.5 s. `ACLineStatus` 1 is online (a desktop with no battery, or a laptop
+on its adapter); 0 is offline (on battery); any other value is unknown. The
+first check waits up to 10 s for a reading. A reading older than 3 s, a helper
+that cannot start or has stopped, or an unreadable line is unknown. The runner
+stops the helper after the run (`guard.close()`); the helper also ends when its
+output pipe closes. There is no bypass variable. `python3 -m lab.power` prints
+the state and exits 0 only on wall power: run it before `scripts/sitl-up`.
 
 Offline or unknown status prevents connection and child launch. During a run,
 either status stops the child process group. The runner writes the failure
@@ -101,11 +112,11 @@ thread; other-thread embedders provide cancellation through the guard callback.
 
 ## Review clarifications
 
-`read_ac(root=...)` returns `ACState.ONLINE`, `OFFLINE` or `UNKNOWN`.
+`read_ac(root=...)` and `WindowsHostPower()` return `ACState.ONLINE`, `OFFLINE` or `UNKNOWN`.
 `WallPowerGuard(source=...)` accepts a prompt, zero-argument source for tests.
 Source exceptions and invalid return values cause unknown status.
 The guard never signals, polls or reaps the child. The runner owns cleanup.
-Create a new guard for each run. Injected fake transports skip the default
+Create a new guard for each run; the runner calls its `close()` if it has one. Injected fake transports skip the default
 guard, so tests do not depend on host power. Supply a guard to test AC loss.
 The CLI always supplies a guard. It has no AC bypass flag.
 
