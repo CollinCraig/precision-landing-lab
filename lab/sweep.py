@@ -9,8 +9,10 @@ touchdown error and the outcome class. Seeds and ranges come from a registered s
 Without --lua, the vehicle flies the baseline: ArduPilot's own AUTO mission (takeoff, hold,
 LAND at the pad). That is not the owner's controller, and every record says so.
 With --lua DIR, the sweep copies the Lua scripts in DIR once and SITL loads the copies. A run
-counts as a Lua controller run only when a script took control (sweep_flight.TAKEOVER_RULE).
-A loaded script that never takes over leaves the run a baseline run, and the record says so.
+counts as a Lua controller run only when the vehicle's own log shows that a script requested a
+mode in flight (sweep_flight.TAKEOVER_RULE). A loaded script that never takes over leaves the run
+a baseline run. A run in which the mode changed and nothing shows who asked is "unattributed".
+Fault timing also comes from the vehicle's log (sweep_flight.exposure).
 """
 import argparse
 import hashlib
@@ -29,12 +31,14 @@ from .endpoint import Reservation
 from .link import CODES, EQUIPMENT_HOST, Evidence, RunFailure
 from .run import provenance
 from .supervise import AC_LOST, CLEANUP_FAILED, REFUSED
-from . import sweep_flight
+from . import sweep_flight, vehicle_log
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_SUITE = REPO / "evals" / "suites" / "dev-sweep-v1.json"
 REGISTRY = REPO / "evals" / "suites" / "registered.json"
-RUN_FORMAT, RUN_FORMAT_VERSION = "pll-sweep-run", 2
+# Format 3: attribution and fault timing come from the vehicle log (controller.takeover.evidence,
+# fault_exposure.duration, vehicle_log). Format 2 records are still read by the plotter.
+RUN_FORMAT, RUN_FORMAT_VERSION = "pll-sweep-run", 3
 SUMMARY_FORMAT, PLAN_FORMAT = "pll-sweep-summary", "pll-sweep-plan"
 SNAPSHOT = "lua-snapshot"  # the sweep-owned copy of the Lua inputs, inside the sweep folder
 PROTECTED = [REPO / "lua" / "landing"]  # the owner's folder: the platform never writes inside it
@@ -47,6 +51,9 @@ BASELINE_LABEL = "baseline: ArduPilot AUTO mission (takeoff, hold, LAND at the p
 SCRIPTS_LABEL = ("baseline: ArduPilot AUTO mission with Lua scripts supplied. No script took control, "
                  "so this is not a controller result.")
 LUA_LABEL = "Lua controller: a supplied script took control (" + sweep_flight.TAKEOVER_RULE + ")."
+UNATTRIBUTED_LABEL = ("unattributed: Lua scripts were supplied and the mode changed in flight, but nothing shows that "
+                      "a script requested it. Not a controller result and not a clean baseline.")
+LABELS = {"lua": LUA_LABEL, "unattributed": UNATTRIBUTED_LABEL, "baseline": SCRIPTS_LABEL}
 BUILTIN_SHA256 = "4caa3e509113eb1622383fa55f11a0078f2526042481095c056a22d04c1b9b95"  # scripts/sitl-up pin
 
 
@@ -404,21 +411,24 @@ def run_one(suite, suite_id, seed, out, *, reservation, scripts=None, container=
         elif exit_code in (REFUSED, AC_LOST) and obs["stop"] not in INFRA_STOPS:
             obs["stop"] = "ac_unavailable" if exit_code == REFUSED else "ac_lost"
             obs["stop_detail"] = f"wall power was refused or lost (supervisor exit status {exit_code} at teardown)"
-        took = scripts is not None and obs["takeover"] is not None
-        controller = {"kind": "lua" if took else "baseline",
-                      "label": LUA_LABEL if took else SCRIPTS_LABEL if scripts else BASELINE_LABEL,
+        # SITL has stopped, so its log is complete. The vehicle log is the evidence for who requested
+        # a mode (B5) and for when a fault parameter changed (B3). Without a log, neither is claimed.
+        log = vehicle_log.evidence(run_path)
+        took = sweep_flight.attribution(scripts is not None, obs, (obs["takeover"] or {}).get("t_sim_s"), log["modes"])
+        controller = {"kind": took["kind"], "label": LABELS[took["kind"]] if scripts else BASELINE_LABEL,
                       "scripts_supplied": scripts["files"] if scripts else None}
         if scripts:
-            controller["takeover"] = {"observed": took, "t_sim_s": obs["takeover"]["t_sim_s"] if took else None,
-                                      "rule": sweep_flight.TAKEOVER_RULE}
+            controller["takeover"] = {key: took[key] for key in took if key != "kind"}
             controller["lua_errors"] = [event[3] for event in obs["events"] if event[1] == "lua_error"]
-        cls, detail, observed = classify(obs, suite, baseline=not took)
+        # The rule "leaving AUTO is a failsafe" holds only for a baseline run.
+        cls, detail, observed = classify(obs, suite, baseline=took["kind"] == "baseline")
     finally:
         if obs is None:  # an error before the flight object existed
             cls, detail, observed = "infrastructure", "runner_error: the run did not start", None
             obs = dict(flight_class.empty(), stop="runner_error", stop_detail=detail)
             controller = {"kind": "baseline", "label": SCRIPTS_LABEL if scripts else BASELINE_LABEL,
                           "scripts_supplied": scripts["files"] if scripts else None}
+            log = vehicle_log.evidence(run_path)
         result = evidence.finish(v1_failure(cls, detail, obs["stop"]))
     record = {"format": RUN_FORMAT, "format_version": RUN_FORMAT_VERSION, "run_id": run_id, "seed": seed,
               "suite": {key: suite_id[key] for key in ("name", "version", "sha256", "plan_sha256", "registered")},
@@ -430,9 +440,9 @@ def run_one(suite, suite_id, seed, out, *, reservation, scripts=None, container=
               "pad": {"north_m": suite["mission"]["pad_north_m"], "east_m": suite["mission"]["pad_east_m"],
                       "radius_m": suite["scoring"]["pad_radius_m"]},
               "outcome": {"class": cls, "detail": detail, "observed": observed},
-              "fault_exposure": sweep_flight.exposure(cond["fault"], obs["fault_actions"], sweep_flight.flight_end(obs)),
-              "fault_in_flight_s": sweep_flight.in_flight_s(cond["fault"], obs["fault_actions"],
-                                                            sweep_flight.flight_end(obs)),
+              "fault_exposure": sweep_flight.exposure(cond["fault"], obs["fault_actions"], sweep_flight.flight_end(obs),
+                                                      log["params"]),
+              "vehicle_log": {key: log[key] for key in ("file", "sha256", "bytes", "skipped_bytes", "modes", "error")},
               "touchdown": obs["touchdown"], "final": obs["final"],
               "timeline_sim_s": {key: obs[key] for key in ("armed_s", "airborne_s", "descent_s", "touchdown_s",
                                                            "disarmed_s", "end_s")},
@@ -454,13 +464,15 @@ def summarize(suite_id, plan, records, not_run, started_unix, wall_s, git):
     flown = len(records) - counts["infrastructure"]
     interval = wilson(counts["landed_on_pad"], flown)
     took = sum(1 for r in records if r["controller"]["kind"] == "lua")
+    unattributed = sum(1 for r in records if r["controller"]["kind"] == "unattributed")
     return {"format": SUMMARY_FORMAT, "format_version": RUN_FORMAT_VERSION,
             "suite": dict(suite_id, seeds_planned=len(plan["selection"]["seeds"])),
             "selection": {"kind": plan["selection"]["kind"], "how": plan["selection"]["how"],
                           "excluded_seeds": len(plan["selection"]["excluded_seeds"])},
-            "arm": plan["arm"], "runs_with_lua_takeover": took,
+            "arm": plan["arm"], "runs_with_lua_takeover": took, "runs_unattributed": unattributed,
             "label": BASELINE_LABEL if plan["arm"] == "baseline" else
-            f"Lua scripts supplied. A script took control in {took} of {len(records)} runs; the other runs are baseline runs.",
+            f"Lua scripts supplied. The vehicle log shows that a script took control in {took} of {len(records)} runs; "
+            f"{unattributed} are unattributed; the other runs are baseline runs.",
             "git": git, "started_unix_s": started_unix, "wall_s": round(wall_s, 1),
             "counts": counts, "runs_flown": flown,
             "on_pad_rate": None if not flown else round(counts["landed_on_pad"] / flown, 4),
@@ -528,6 +540,9 @@ def sweep(suite, suite_id, seeds, out, *, max_minutes, lua=None, container=None,
                 + ("" if touchdown is None else f", touchdown error {touchdown['radial_err_m']:.3f} m")
                 + f", {record['wall_s']} s)")
             # Never start another simulator after a doubtful teardown, a busy port or a power loss.
+            # After a doubtful teardown the simulator may still run. Its launcher holds the "live" lock
+            # of the SITL instance until that process is gone, so no other sweep can take the instance
+            # when this one releases its reservation (B2, lab/endpoint.py).
             if record["cleanup_error"]:
                 why_stopped = "SITL cleanup could not be confirmed"
             elif record["port_busy"]:
@@ -600,7 +615,8 @@ def main(argv=None):
           + ("" if suite_id["registered"] else " (NOT REGISTERED)")
           + f", {len(seeds)} of {len(suite['seeds'])} seeds, "
           + ("controller: " + BASELINE_LABEL if kind == "baseline" else
-             f"Lua scripts from {args.lua} (a run counts as a controller run only when a script takes control)"),
+             f"Lua scripts from {args.lua} (a run counts as a controller run only when the vehicle log shows "
+             "that a script requested a mode in flight)"),
           flush=True)
     print(f"sweep: results in {out}", flush=True)
     try:

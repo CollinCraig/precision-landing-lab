@@ -4,7 +4,10 @@ A reader (the sweep, the opt-in hello test) does three things in this order:
 
 1. It takes the reservation lock of the port (`sitl-endpoint-PORT.lock`) and the lock of the SITL
    instance on this network (`sitl-instance-NETWORK-N.lock`). Two readers never share a port, and
-   two readers on different ports never share the other SITL ports (RC input, UDP 5501).
+   two readers on different ports never share the other SITL ports (RC input, UDP 5501). It also
+   checks that no simulator of that instance is still alive (`sitl-instance-NETWORK-N.live.lock`,
+   held by every launcher until its SITL process is gone), so an earlier batch whose teardown was
+   not confirmed keeps the instance.
 2. It checks that no launcher already owns the port (the lock of scripts/sitl-up). While the
    reservation is held, a launcher refuses to start on the port unless the holder started it.
 3. Only then it binds the port, without SO_REUSEADDR. That bind fails when any other socket has
@@ -70,6 +73,16 @@ def instance_lock_path(instance=0):
     return lock_dir() / f"sitl-instance-{network_id()}-{instance}.lock"
 
 
+def instance_live_lock_path(instance=0):
+    """The lock that every launcher of SITL instance N holds itself, from its start until its SITL
+    process is gone (B2). The kernel frees it only when the last process of that launcher has exited.
+
+    A reader holds the instance lock for its batch, so its own launcher cannot take that one. Without
+    this second lock the instance would be free the moment the reader lets go, also after a teardown
+    that nobody could confirm, when the simulator may still run."""
+    return lock_dir() / f"sitl-instance-{network_id()}-{instance}.live.lock"
+
+
 def _try_lock(path):
     """Open `path` and take an exclusive lock without waiting. Return the fd, or None when it is held.
 
@@ -122,6 +135,16 @@ class Reservation:
             self._hold(path, f"SITL instance {instance} already runs on this network, or another sweep or test "
                              f"reserved it (lock: {path}). Two simulators with one instance number share the RC "
                              f"input port (UDP {5501 + 10 * instance}). Wait for it, or use a private network namespace")
+            # The instance lock was free, but a simulator that an earlier holder started may have
+            # outlived it (a teardown that could not be confirmed). Its launcher still holds this lock.
+            live = instance_live_lock_path(instance)
+            probe = _try_lock(live)
+            if probe is None:
+                raise RunFailure("connection_failed",
+                                 f"a simulator of SITL instance {instance} from an earlier sweep, test or hand start "
+                                 f"is still alive on this network (lock: {live}). Its teardown was not confirmed. "
+                                 f"Find the leftover arducopter process and stop it; the lock frees when it is gone")
+            os.close(probe)  # the launcher that this reader starts takes it; an outsider fails on the instance lock
         except BaseException:
             self.release()
             raise

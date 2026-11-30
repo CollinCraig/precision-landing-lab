@@ -21,6 +21,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # tests import m1_support by name
 from lab import sweep, sweep_flight
 from lab.link import RunFailure
+from dataflash_support import AUTO, EKF_FAILSAFE, GCS_COMMAND, GUIDED, LAND, SCRIPTING, write_log
 from m1_support import wire
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +53,11 @@ def observation(**changes):
 
 def event(kind, text, t=70.0, phase="after_arming"):
     return [t, kind, phase, text]
+
+
+def states(exposure):
+    """The three state fields of an exposure and its `complete` flag."""
+    return {key: exposure[key] for key in ("assigned", "injected", "cleared", "complete")}
 
 
 class SuiteTests(unittest.TestCase):
@@ -371,7 +377,7 @@ class TrackerTests(unittest.TestCase):
         on, off = f.obs["fault_actions"]
         self.assertEqual((on["phase"], on["value"], on["confirmed"], on["confirmed_t_sim_s"]), ("on", 0.0, False, None))
         self.assertEqual((off["phase"], off["confirmed"], off["confirmed_t_sim_s"]), ("off", True, 72.1))
-        self.assertEqual(sweep_flight.exposure(fault, f.obs["fault_actions"]),
+        self.assertEqual(states(sweep_flight.exposure(fault, f.obs["fault_actions"])),
                          {"assigned": "gps_loss", "injected": "unconfirmed", "cleared": "confirmed", "complete": False})
         self.reply(f, "SIM_GPS1_ENABLE", 1.0)  # a repeated clear reply changes nothing
         self.assertFalse(on["confirmed"])
@@ -385,19 +391,26 @@ class TrackerTests(unittest.TestCase):
         def action(phase, param, value, confirmed):
             return {"t_sim_s": 70.0, "param": param, "value": value, "phase": phase, "confirmed": confirmed}
         loss, baro = {"kind": "gps_loss"}, {"kind": "stale_altitude"}
-        self.assertEqual(sweep_flight.exposure({"kind": "none"}, []),
-                         {"assigned": "none", "injected": "none", "cleared": "none", "complete": True})
-        self.assertEqual(sweep_flight.exposure(loss, []),  # the vehicle disarmed before the fault time
+        nothing = sweep_flight.exposure({"kind": "none"}, [])
+        self.assertEqual(states(nothing), {"assigned": "none", "injected": "none", "cleared": "none", "complete": True})
+        self.assertEqual((nothing["duration"]["status"], nothing["evidence"]), ("none", "none"))
+        unsent = sweep_flight.exposure(loss, [])  # the vehicle disarmed before the fault time
+        self.assertEqual(states(unsent),
                          {"assigned": "gps_loss", "injected": "not_sent", "cleared": "not_sent", "complete": False})
-        self.assertEqual(sweep_flight.exposure(loss, [action("on", "SIM_GPS1_ENABLE", 0.0, True)]),  # landed during the fault
+        self.assertEqual(unsent["duration"]["status"], "unknown")
+        self.assertEqual(states(sweep_flight.exposure(loss, [action("on", "SIM_GPS1_ENABLE", 0.0, True)])),  # landed during the fault
                          {"assigned": "gps_loss", "injected": "confirmed", "cleared": "not_sent", "complete": False})
         half = [action("on", "SIM_BARO_FREEZE", 1.0, True), action("on", "SIM_BAR2_FREEZE", 1.0, False)]
         self.assertEqual(sweep_flight.exposure(baro, half)["injected"], "unconfirmed")
         self.assertEqual(sweep_flight.exposure(baro, half[:1])["injected"], "unconfirmed", "one of two requests is missing")
         full = [action("on", "SIM_BARO_FREEZE", 1.0, True), action("on", "SIM_BAR2_FREEZE", 1.0, True),
                 action("off", "SIM_BARO_FREEZE", 0.0, True), action("off", "SIM_BAR2_FREEZE", 0.0, True)]
-        self.assertEqual(sweep_flight.exposure(baro, full),
-                         {"assigned": "stale_altitude", "injected": "confirmed", "cleared": "confirmed", "complete": True})
+        replied = sweep_flight.exposure(baro, full)
+        # B3: four replies prove that the fault went on and off. They do not measure how long it lasted.
+        self.assertEqual(states(replied),
+                         {"assigned": "stale_altitude", "injected": "confirmed", "cleared": "confirmed", "complete": False})
+        self.assertEqual((replied["duration"]["status"], replied["duration"]["seconds"], replied["evidence"]),
+                         ("bound", None, "replies"))
 
     def test_one_reply_confirms_one_request(self):
         f = self.flight()
@@ -407,8 +420,8 @@ class TrackerTests(unittest.TestCase):
         self.reply(f, "SIM_BARO_FREEZE", 1.0)
         self.assertEqual([a["confirmed"] for a in f.obs["fault_actions"]], [True, False])
 
-    def test_takeover_needs_guided_while_armed_and_airborne(self):
-        """B5: the only takeover evidence is the mode that the sweep driver never requests."""
+    def test_guided_is_noted_only_while_armed_and_airborne(self):
+        """B5: GUIDED in telemetry is a hint that something took the mode. It is never credit by itself."""
         f = self.flight()
         self.feed(f, 1.0, 0.0, armed=False, mode=4)   # GUIDED on the ground, disarmed: nothing
         self.feed(f, 2.0, 0.0, mode=4)                # armed, not airborne: nothing
@@ -445,31 +458,181 @@ class TrackerTests(unittest.TestCase):
         self.feed(f, 2.2, 3.0, mode=3)
         self.assertEqual((f.obs["airborne_s"], f.obs["takeover"]), (2.0, {"t_sim_s": 2.0, "mode": 4}))
 
-    def test_exposure_ends_with_the_flight(self):
-        """B3, round 2: a switch-on at or after the end of the flight is no injection, a switch-off after it
-        does not complete the duration, and the measured in-flight time is a separate value."""
-        def action(phase, sent, confirmed):
-            return {"t_sim_s": sent, "param": "SIM_GPS1_ENABLE", "value": 0.0 if phase == "on" else 1.0, "phase": phase,
-                    "confirmed": confirmed is not None, "confirmed_t_sim_s": confirmed}
+    @staticmethod
+    def loss_action(phase, sent, confirmed):
+        return {"t_sim_s": sent, "param": "SIM_GPS1_ENABLE", "value": 0.0 if phase == "on" else 1.0, "phase": phase,
+                "confirmed": confirmed is not None, "confirmed_t_sim_s": confirmed}
+
+    def test_a_delayed_reply_never_measures_the_fault_duration(self):
+        """B3, the review's first case: a 3 s fault. The switch-on is sent at 10.0 s and its reply comes at
+        12.9 s. The switch-off is sent at 13.0 s and confirmed at 13.1 s. Two replies 0.2 s apart are not a
+        whole 3 s fault: without the vehicle log the duration is a bound, and nothing claims the whole one."""
         loss = {"kind": "gps_loss", "start_after_descent_s": 2.0, "duration_s": 3.0}
-        exposure, measured = sweep_flight.exposure, sweep_flight.in_flight_s
+        actions = [self.loss_action("on", 10.0, 12.9), self.loss_action("off", 13.0, 13.1)]
+        seen = sweep_flight.exposure(loss, actions, 30.0)
+        self.assertEqual((seen["injected"], seen["cleared"]), ("confirmed", "confirmed"))
+        self.assertFalse(seen["complete"], "delayed replies do not confirm the whole duration")
+        self.assertEqual(seen["evidence"], "replies")
+        duration = seen["duration"]
+        self.assertEqual((duration["status"], duration["seconds"], duration["assigned_s"]), ("bound", None, 3.0))
+        # A reply time is no limit of the change that it reports (round 1 review): the only limits that
+        # telemetry proves are zero and the time from the switch-on request to the end of the flight.
+        self.assertEqual((duration["basis"], duration["at_least_s"]), ("telemetry", 0.0))
+        self.assertAlmostEqual(duration["at_most_s"], 20.0)
+        self.assertEqual((seen["on_s"], seen["off_s"]), (None, None), "telemetry gives no switch time")
+        # The vehicle log settles it. The autopilot applied the switch-on late, at 12.85 s: a 0.2 s fault.
+        log = [[5.0, "SIM_GPS1_ENABLE", 1.0], [12.85, "SIM_GPS1_ENABLE", 0.0], [13.05, "SIM_GPS1_ENABLE", 1.0]]
+        short = sweep_flight.exposure(loss, actions, 30.0, log)
+        self.assertEqual((short["duration"]["status"], short["evidence"]), ("measured", "vehicle_log"))
+        self.assertAlmostEqual(short["duration"]["seconds"], 0.2)
+        self.assertEqual((short["on_s"], short["off_s"]), (12.85, 13.05))
+        self.assertFalse(short["complete"], "0.2 s of an assigned 3 s is not the whole duration")
+        # The same requests with the switch-on applied at once: the log shows the whole 3 s.
+        log[1][0] = 10.02
+        whole = sweep_flight.exposure(loss, actions, 30.0, log)
+        self.assertAlmostEqual(whole["duration"]["seconds"], 3.03)
+        self.assertTrue(whole["complete"])
+
+    def test_a_missing_switch_off_reply_gives_a_bound_and_never_a_measured_duration(self):
+        """B3, the review's second case: the switch-off reply never comes and the vehicle lands at 30.0 s.
+        The earlier code reported 17.1 s as measured. The real clearing time is unknown: the switch-off may
+        have been applied at 13.0 s, or never."""
+        loss = {"kind": "gps_loss", "start_after_descent_s": 2.0, "duration_s": 3.0}
+        actions = [self.loss_action("on", 10.0, 12.9), self.loss_action("off", 13.0, None)]
+        for log in (None, [[12.85, "SIM_GPS1_ENABLE", 0.0]]):  # replies only, and a log that has no switch-off
+            seen = sweep_flight.exposure(loss, actions, 30.0, log)
+            duration = seen["duration"]
+            self.assertEqual((seen["injected"], seen["cleared"], seen["complete"]), ("confirmed", "unconfirmed", False))
+            self.assertEqual((duration["status"], duration["seconds"]), ("bound", None), "never a measured value")
+            self.assertAlmostEqual(duration["at_least_s"], 0.0 if log is None else 0.15)
+            self.assertAlmostEqual(duration["at_most_s"], 20.0 if log is None else 17.15)
+            self.assertEqual(duration["basis"], "telemetry" if log is None else "vehicle_log_and_requests")
+            self.assertIsNone(seen["off_s"])
+        # No end of the flight is known either (a timeout in the air): nothing limits the duration.
+        open_end = sweep_flight.exposure(loss, actions, None)["duration"]
+        self.assertEqual((open_end["status"], open_end["at_most_s"]), ("bound", None))
+        # A lost reply does not hide a switch-off that the vehicle log holds.
+        logged = sweep_flight.exposure(loss, actions, 30.0, [[10.0, "SIM_GPS1_ENABLE", 0.0], [13.0, "SIM_GPS1_ENABLE", 1.0]])
+        self.assertEqual((logged["cleared"], logged["duration"]["status"], logged["complete"]), ("confirmed", "measured", True))
+
+    def test_replies_alone_never_measure_or_complete_a_fault(self):
+        """B3, round 1 review: a request and its reply carry the time of the latest position sample, so
+        they can share one time. The earlier code took two equal limits for a logged time: with the
+        vehicle log withheld, 44 of the 67 saved faults came out measured and complete. Seed 5209 had
+        2.65 s from replies (measured, complete) where its log holds 2.679761 s."""
+        loss = {"kind": "gps_loss", "start_after_descent_s": 2.0, "duration_s": 2.65}
+        actions = [self.loss_action("on", 70.0, 70.0), self.loss_action("off", 72.65, 72.65)]
+        for log in (None, []):  # no readable log, and a log without any record of the fault
+            seen = sweep_flight.exposure(loss, actions, 90.0, log)
+            duration = seen["duration"]
+            self.assertEqual((seen["injected"], seen["evidence"]), ("confirmed", "replies"))
+            self.assertEqual((duration["status"], duration["seconds"]), ("bound", None), "replies alone never measure")
+            self.assertFalse(seen["complete"], "replies alone never give the whole duration")
+            self.assertEqual(duration["basis"], "telemetry")
+            self.assertEqual((seen["on_s"], seen["off_s"]), (None, None))
+            self.assertEqual((duration["at_least_s"], duration["at_most_s"]), (0.0, 20.0))
+        # The fault was still on at the touchdown by the replies: also a bound, never a duration to the end.
+        landed = sweep_flight.exposure(loss, actions[:1], 71.0)
+        self.assertEqual((landed["duration"]["status"], landed["duration"]["seconds"]), ("bound", None))
+        late = sweep_flight.exposure(loss, [actions[0], self.loss_action("off", 95.0, 95.0)], 71.0)
+        self.assertEqual((late["duration"]["status"], late["duration"]["seconds"]), ("bound", None))
+        # Two parts, one in the log and one known from its reply only: still nothing measured.
+        baro = {"kind": "stale_altitude", "duration_s": 2.0}
+        parts = [{"t_sim_s": 70.0, "param": name, "value": value, "phase": phase, "confirmed": True, "confirmed_t_sim_s": t}
+                 for phase, value, t in (("on", 1.0, 70.0), ("off", 0.0, 72.0)) for name in ("SIM_BARO_FREEZE", "SIM_BAR2_FREEZE")]
+        for part in parts[2:]:
+            part["t_sim_s"] = 72.0
+        half = sweep_flight.exposure(baro, parts, 90.0, [[70.01, "SIM_BARO_FREEZE", 1.0], [72.01, "SIM_BARO_FREEZE", 0.0]])
+        self.assertEqual((half["injected"], half["duration"]["status"], half["duration"]["basis"], half["complete"]),
+                         ("confirmed", "bound", "telemetry", False))
+        # The reply of seed 5200 came with 88.637 s, and the log put the change at 88.649526 s: the log decides.
+        real = sweep_flight.exposure(loss, [self.loss_action("on", 88.6, 88.637), self.loss_action("off", 91.25, 91.3)], 99.0,
+                                     [[88.649526, "SIM_GPS1_ENABLE", 0.0], [91.31, "SIM_GPS1_ENABLE", 1.0]])
+        self.assertEqual((real["on_s"], real["duration"]["status"], real["duration"]["basis"]), (88.649526, "measured", "vehicle_log"))
+        self.assertTrue(real["complete"])
+
+    def test_a_logged_clearing_that_the_sweep_did_not_request_ends_the_fault(self):
+        """B3, round 1 review: the switch-on is logged at 10 s, the log holds a switch-off at 11 s that
+        the sweep never requested, and the vehicle lands at 30 s. The earlier code said 20 s to the end
+        of the flight. The parameter was on for 1 s."""
+        loss = {"kind": "gps_loss", "duration_s": 3.0}
+        log = [[5.0, "SIM_GPS1_ENABLE", 1.0], [10.0, "SIM_GPS1_ENABLE", 0.0], [11.0, "SIM_GPS1_ENABLE", 1.0]]
+        seen = sweep_flight.exposure(loss, [self.loss_action("on", 9.98, 10.0)], 30.0, log)
+        self.assertEqual((seen["duration"]["status"], seen["duration"]["seconds"], seen["off_s"]), ("measured", 1.0, 11.0))
+        self.assertEqual((seen["cleared"], seen["complete"]), ("not_sent", False))
+        # The same before the sweep's own, later switch-off: the first end in the log counts.
+        both = sweep_flight.exposure(loss, [self.loss_action("on", 9.98, 10.0), self.loss_action("off", 13.0, 13.1)], 30.0,
+                                     log + [[13.05, "SIM_GPS1_ENABLE", 1.0]])
+        self.assertEqual((both["duration"]["status"], both["duration"]["seconds"]), ("measured", 1.0))
+        # One part of a two-part fault left its value before the other part went on: the whole fault was
+        # never shown on, so nothing is measured.
+        baro = {"kind": "stale_altitude", "duration_s": 2.0}
+        on = [{"t_sim_s": 10.0, "param": name, "value": 1.0, "phase": "on", "confirmed": True, "confirmed_t_sim_s": 10.1}
+              for name in ("SIM_BARO_FREEZE", "SIM_BAR2_FREEZE")]
+        split = sweep_flight.exposure(baro, on, 30.0, [[10.0, "SIM_BARO_FREEZE", 1.0], [10.2, "SIM_BARO_FREEZE", 0.0],
+                                                       [10.4, "SIM_BAR2_FREEZE", 1.0]])
+        self.assertEqual((split["duration"]["status"], split["duration"]["seconds"], split["duration"]["at_least_s"]),
+                         ("bound", None, 0.0))
+        # A real log repeats the whole vector when one part changes (seed 5225 of the 100 run Lua sweep):
+        # the second part shows its old value after the first part went on. That is no end of the fault.
+        glitch = {"kind": "gps_glitch", "duration_s": 4.6, "offset_m": 5.33, "bearing_deg": 9.9}
+        x, y = 4.716723646869874e-05, 1.0094432770016977e-05
+        requests = [{"t_sim_s": t, "param": "SIM_GPS1_GLTCH_" + axis, "value": value, "phase": phase, "confirmed": True,
+                     "confirmed_t_sim_s": t} for phase, t, pair in (("on", 69.597, (x, y)), ("off", 74.199, (0.0, 0.0)))
+                    for axis, value in zip("XY", pair)]
+        vector = [[69.64713, "SIM_GPS1_GLTCH_X", x], [69.647963, "SIM_GPS1_GLTCH_X", x], [69.647963, "SIM_GPS1_GLTCH_Y", 0.0],
+                  [69.647963, "SIM_GPS1_GLTCH_Z", 0.0], [69.649629, "SIM_GPS1_GLTCH_Y", y], [69.650462, "SIM_GPS1_GLTCH_Y", y],
+                  [74.219467, "SIM_GPS1_GLTCH_X", 0.0], [74.2203, "SIM_GPS1_GLTCH_X", 0.0], [74.2203, "SIM_GPS1_GLTCH_Y", y],
+                  [74.2203, "SIM_GPS1_GLTCH_Z", 0.0], [74.221966, "SIM_GPS1_GLTCH_Y", 0.0]]
+        whole = sweep_flight.exposure(glitch, requests, 82.999, vector)
+        self.assertEqual((whole["duration"]["status"], whole["on_s"], whole["off_s"], whole["complete"]),
+                         ("measured", 69.649629, 74.219467, True))
+        self.assertAlmostEqual(whole["duration"]["seconds"], 4.569838)
+
+    def test_the_log_start_never_counts_as_a_parameter_request(self):
+        """The log lists every parameter once at its start. That list holds the switch-off value of each
+        fault parameter, before any request: it never confirms a later switch-off."""
+        loss = {"kind": "gps_loss", "duration_s": 3.0}
+        actions = [self.loss_action("on", 10.0, None), self.loss_action("off", 13.0, None)]
+        log = [[5.0, "SIM_GPS1_ENABLE", 1.0], [10.01, "SIM_GPS1_ENABLE", 0.0], [10.011, "SIM_GPS1_ENABLE", 0.0]]
+        seen = sweep_flight.exposure(loss, actions, 30.0, log)
+        self.assertEqual((seen["injected"], seen["cleared"], seen["on_s"]), ("confirmed", "unconfirmed", 10.01))
+        self.assertEqual(sweep_flight.exposure(loss, actions, 30.0, [[5.0, "SIM_GPS1_ENABLE", 1.0]])["injected"], "unconfirmed")
+        other = [[10.01, "SIM_GPS2_ENABLE", 0.0], [10.01, "SIM_GPS1_ENABLE", 0.5]]  # another name, another value
+        self.assertEqual(sweep_flight.exposure(loss, actions, 30.0, other)["injected"], "unconfirmed")
+
+    def test_exposure_ends_with_the_flight(self):
+        """B3, round 2: a switch-on at or after the end of the flight is no injection, and a fault that was
+        still on at the touchdown lasted until the touchdown, whatever came later."""
+        action = self.loss_action
+        loss = {"kind": "gps_loss", "start_after_descent_s": 2.0, "duration_s": 3.0}
+        exposure = sweep_flight.exposure
         after = [action("on", 50.0, 50.1), action("off", 53.0, 53.1)]  # touchdown at 12, both sent at the disarm
-        self.assertEqual(exposure(loss, after, 12.0),
+        self.assertEqual(states(exposure(loss, after, 12.0)),
                          {"assigned": "gps_loss", "injected": "after_flight", "cleared": "confirmed", "complete": False})
-        self.assertIsNone(measured(loss, after, 12.0))
+        self.assertEqual(exposure(loss, after, 12.0)["duration"]["status"], "unknown")
         late_reply = [action("on", 11.9, 12.0)]  # sent in flight, confirmed only at the touchdown
         self.assertEqual(exposure(loss, late_reply, 12.0)["injected"], "after_flight")
-        whole = [action("on", 70.0, 70.1), action("off", 73.0, 73.2)]
-        self.assertEqual(exposure(loss, whole, 80.0),
+        late_log = [[12.0, "SIM_GPS1_ENABLE", 0.0]]  # the vehicle log puts it at the touchdown too
+        self.assertEqual(exposure(loss, [action("on", 11.9, None)], 12.0, late_log)["injected"], "after_flight")
+        log = [[70.05, "SIM_GPS1_ENABLE", 0.0], [73.1, "SIM_GPS1_ENABLE", 1.0]]
+        whole = exposure(loss, [action("on", 70.0, 70.1), action("off", 73.0, 73.2)], 80.0, log)
+        self.assertEqual(states(whole),
                          {"assigned": "gps_loss", "injected": "confirmed", "cleared": "confirmed", "complete": True})
-        self.assertAlmostEqual(measured(loss, whole, 80.0), 3.1)
-        landed_first = [action("on", 70.0, 70.1), action("off", 73.0, 73.2)]  # the flight ended at 71.5
-        self.assertEqual(exposure(loss, landed_first, 71.5),
-                         {"assigned": "gps_loss", "injected": "confirmed", "cleared": "confirmed", "complete": False})
-        self.assertAlmostEqual(measured(loss, landed_first, 71.5), 1.4)
-        self.assertAlmostEqual(measured(loss, [action("on", 70.0, 70.1)], 71.5), 1.4)   # never switched off
-        self.assertIsNone(measured(loss, [action("on", 70.0, None)], 71.5))            # never confirmed
-        self.assertIsNone(measured({"kind": "none"}, [], 71.5))
+        self.assertAlmostEqual(whole["duration"]["seconds"], 3.05)
+        # The flight ended at 71.5 s, before the switch-off request at 73.0 s: the fault lasted to the touchdown.
+        landed_first = exposure(loss, [action("on", 70.0, 70.1), action("off", 73.0, 73.2)], 71.5, log)
+        self.assertEqual((landed_first["duration"]["status"], landed_first["complete"]), ("until_flight_end", False))
+        self.assertAlmostEqual(landed_first["duration"]["seconds"], 1.45)
+        never_off = exposure(loss, [action("on", 70.0, 70.1)], 71.5, log[:1])
+        self.assertEqual(never_off["duration"]["status"], "until_flight_end")
+        self.assertAlmostEqual(never_off["duration"]["seconds"], 1.45)
+        # The same landing with a reply only: the switch-on time is not exact, so the time is a bound.
+        replied = exposure(loss, [action("on", 70.0, 70.1)], 71.5)["duration"]
+        self.assertEqual((replied["status"], replied["seconds"]), ("bound", None))
+        self.assertAlmostEqual(replied["at_least_s"], 0.0)
+        self.assertAlmostEqual(replied["at_most_s"], 1.5)
+        self.assertEqual(exposure(loss, [action("on", 70.0, None)], 71.5)["duration"]["status"], "unknown")  # never confirmed
         obs = observation()
         self.assertEqual(sweep_flight.flight_end(obs), 80.0)
         self.assertEqual(sweep_flight.flight_end(dict(obs, touchdown_s=None)), 83.0)  # no touchdown seen: the disarm
@@ -487,6 +650,105 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(f.obs["events"], [[1.0, "failsafe", "before_arming", "EKF Failsafe: pre-flight test"],
                                            [2.0, "failsafe", "after_arming", "EKF Failsafe: changed to LAND Mode"]],
                          "a real event after 300 texts is still captured")
+
+
+class AttributionTests(unittest.TestCase):
+    """B5: who requested the mode. Made-up MODE records (time s, mode, reason), as lab.vehicle_log gives them."""
+
+    TIMELINE = {"armed_s": 40.0, "airborne_s": 44.0, "touchdown_s": 80.0, "disarmed_s": 83.0, "end_s": 84.0}
+    START = [[24.5, AUTO, GCS_COMMAND], [40.2, AUTO, GCS_COMMAND]]  # the driver's own AUTO request, before the takeoff
+
+    def who(self, modes, guided_s=None, scripts=True, **timeline):
+        return sweep_flight.attribution(scripts, dict(self.TIMELINE, **timeline), guided_s, modes)
+
+    def test_guided_alone_never_earns_lua_credit(self):
+        """The round-3 finding: GUIDED in flight plus any supplied script made the run a Lua run. A ground
+        station can request GUIDED too, and then the vehicle log names it as the requester."""
+        by_gcs = self.who(self.START + [[61.0, GUIDED, GCS_COMMAND]], guided_s=61.2)
+        self.assertEqual((by_gcs["kind"], by_gcs["observed"], by_gcs["evidence"]), ("unattributed", False, None))
+        self.assertIn("mode 4 with reason GCS_COMMAND at 61.000 s", by_gcs["detail"])
+        self.assertIn("names no script as the requester", by_gcs["detail"])
+        no_log = self.who(None, guided_s=61.2)  # no vehicle log: the mode is all there is
+        self.assertEqual((no_log["kind"], no_log["vehicle_log_read"]), ("unattributed", False))
+        self.assertIn("No vehicle log could be read", no_log["detail"])
+        # A mode request from outside in flight is unattributed also when telemetry missed the mode.
+        self.assertEqual(self.who(self.START + [[61.0, LAND, GCS_COMMAND]])["kind"], "unattributed")
+
+    def test_a_scripting_mode_request_in_flight_is_the_lua_evidence(self):
+        took = self.who(self.START + [[61.0, GUIDED, SCRIPTING], [75.0, LAND, SCRIPTING]], guided_s=61.2)
+        self.assertEqual((took["kind"], took["observed"], took["t_sim_s"]), ("lua", True, 61.0))
+        self.assertEqual(took["evidence"], {"source": "vehicle log, MODE record", "reason": 32, "reason_name": "SCRIPTING",
+                                            "mode": GUIDED, "t_log_s": 61.0, "records": 2})
+        self.assertEqual(took["mode_changes_in_flight"], [[40.2, AUTO, GCS_COMMAND], [61.0, GUIDED, SCRIPTING],
+                                                          [75.0, LAND, SCRIPTING]])
+        # The evidence does not need GUIDED, and it does not need telemetry to have seen the mode.
+        self.assertEqual(self.who(self.START + [[61.0, LAND, SCRIPTING]])["kind"], "lua")
+        # A script that took the mode before the takeoff and still had it at the takeoff counts from the takeoff.
+        early = self.who([[24.5, AUTO, GCS_COMMAND], [41.0, GUIDED, SCRIPTING]])
+        self.assertEqual((early["kind"], early["t_sim_s"], early["evidence"]["t_log_s"]), ("lua", 44.0, 41.0))
+
+    def test_scripting_requests_outside_the_flight_earn_nothing(self):
+        on_ground_before = [[24.5, AUTO, GCS_COMMAND], [30.0, GUIDED, SCRIPTING], [35.0, AUTO, GCS_COMMAND]]
+        self.assertEqual(self.who(on_ground_before)["kind"], "baseline")
+        after_touchdown = self.START + [[80.0, GUIDED, SCRIPTING]]  # at the touchdown and later: on the ground
+        self.assertEqual(self.who(after_touchdown)["kind"], "baseline")
+        self.assertEqual(self.who(self.START + [[61.0, GUIDED, SCRIPTING]], airborne_s=None)["kind"], "baseline")
+        # No touchdown seen: the flight ends at the disarm.
+        self.assertEqual(self.who(self.START + [[82.0, GUIDED, SCRIPTING]], touchdown_s=None)["kind"], "lua")
+        self.assertEqual(self.who(self.START + [[83.5, GUIDED, SCRIPTING]], touchdown_s=None)["kind"], "baseline")
+
+    def test_a_scripting_request_after_the_disarm_earns_nothing(self):
+        """B5, round 1 review: airborne at 5 s, disarm at 10 s, a GUIDED request by a script at 12 s and a
+        touchdown recorded at 20 s. The earlier code ended the flight at the touchdown and gave Lua credit.
+        The credit ends at the first of the disarm and the touchdown."""
+        late = {"armed_s": 2.0, "airborne_s": 5.0, "disarmed_s": 10.0, "touchdown_s": 20.0, "end_s": 21.0}
+        modes = [[1.0, AUTO, GCS_COMMAND], [12.0, GUIDED, SCRIPTING]]
+        after_disarm = sweep_flight.attribution(True, late, None, modes)
+        self.assertEqual((after_disarm["kind"], after_disarm["observed"], after_disarm["evidence"]), ("baseline", False, None))
+        self.assertEqual(after_disarm["mode_changes_in_flight"], [[1.0, AUTO, GCS_COMMAND]])
+        self.assertEqual(sweep_flight.credit_end(late), 10.0)
+        # At the disarm itself: no credit. Just before it: credit.
+        self.assertEqual(sweep_flight.attribution(True, late, None, modes[:1] + [[10.0, GUIDED, SCRIPTING]])["kind"], "baseline")
+        self.assertEqual(sweep_flight.attribution(True, late, None, modes[:1] + [[9.9, GUIDED, SCRIPTING]])["kind"], "lua")
+        # GUIDED seen in telemetry does not turn the late request into credit: the run is unattributed.
+        self.assertEqual(sweep_flight.attribution(True, late, 12.1, modes)["kind"], "unattributed")
+        # The usual order (touchdown, then disarm) is unchanged, and a request after the touchdown earns nothing.
+        usual = dict(self.TIMELINE)
+        self.assertEqual(sweep_flight.credit_end(usual), 80.0)
+        self.assertEqual(self.who(self.START + [[81.0, GUIDED, SCRIPTING]])["kind"], "baseline")
+        self.assertEqual(sweep_flight.credit_end({"touchdown_s": None, "disarmed_s": None, "end_s": 84.0}), 84.0)
+
+    def test_an_empty_or_open_ended_flight_window_earns_no_lua_credit(self):
+        """B5, round 2 review: a SCRIPTING request at 61 s with the takeoff and the disarm both at 61.5 s
+        earned Lua credit, although the window from the takeoff to the disarm is empty. So did a timeline
+        that held only the takeoff time. A window needs an end after its start."""
+        modes = [[24.5, AUTO, GCS_COMMAND], [61.0, GUIDED, SCRIPTING]]
+        empty = self.who(modes, airborne_s=61.5, disarmed_s=61.5)
+        self.assertEqual((empty["kind"], empty["observed"], empty["evidence"]), ("baseline", False, None))
+        self.assertEqual(empty["mode_changes_in_flight"], [])
+        self.assertEqual(self.who(modes, guided_s=61.2, airborne_s=61.5, disarmed_s=61.5)["kind"], "unattributed")
+        self.assertEqual(self.who(modes, airborne_s=61.5, disarmed_s=61.0)["kind"], "baseline", "an end before the start")
+        # One hundredth of a second of flight under the request is a window.
+        self.assertEqual(self.who(modes, airborne_s=61.5, disarmed_s=61.51)["kind"], "lua")
+        # A timeline without any end: nothing places the request in the flight, and nothing shows a clean baseline.
+        for timeline in ({"airborne_s": 44.0}, {"airborne_s": 44.0, "touchdown_s": None, "disarmed_s": None, "end_s": None}):
+            open_ended = sweep_flight.attribution(True, timeline, None, modes)
+            self.assertEqual((open_ended["kind"], open_ended["observed"], open_ended["evidence"]), ("unattributed", False, None))
+            self.assertIn("no end", open_ended["detail"])
+            self.assertEqual(sweep_flight.attribution(True, timeline, None, None)["kind"], "unattributed")
+            self.assertEqual(sweep_flight.attribution(False, timeline, None, modes)["kind"], "baseline", "no scripts supplied")
+        # The end of the observation still closes the window when neither a touchdown nor a disarm was seen.
+        self.assertEqual(self.who(modes, touchdown_s=None, disarmed_s=None)["kind"], "lua")
+        self.assertEqual(self.who(modes[:1] + [[84.0, GUIDED, SCRIPTING]], touchdown_s=None, disarmed_s=None)["kind"], "baseline")
+
+    def test_a_failsafe_or_no_change_is_a_baseline_run_and_no_scripts_is_always_baseline(self):
+        failsafe = self.who(self.START + [[70.0, LAND, EKF_FAILSAFE]])
+        self.assertEqual(failsafe["kind"], "baseline")
+        self.assertIn("no mode request by a script", failsafe["detail"])
+        self.assertEqual(self.who(self.START)["kind"], "baseline")
+        self.assertEqual(self.who(None)["kind"], "baseline")
+        self.assertEqual(self.who(self.START + [[61.0, GUIDED, SCRIPTING]], scripts=False)["kind"], "baseline")
+        self.assertEqual(self.who(None, guided_s=61.0, scripts=False)["kind"], "baseline")
 
 
 class Message(types.SimpleNamespace):
@@ -657,12 +919,15 @@ class RunTests(unittest.TestCase):
         FakeFlight.result = observation()
         FakeFlight.telemetry_ready = True
         self.addCleanup(setattr, FakeFlight, "telemetry_ready", True)
+        self.vehicle_log = None  # made-up MODE and PARM records that the fake SITL leaves as its log
 
     def runner(self, process=None, mav=FakeMav):
         def start(run_path, suite_data, scripts, log, port, env):
             self.assertTrue((run_path / "conditions.parm").is_file(), "the parameter file exists before the start")
             self.assertEqual(env, {"SITL_ENDPOINT_RESERVED": "1"}, "the launcher learns that its caller holds the port")
             self.started.append((run_path, scripts, port))
+            if self.vehicle_log is not None:
+                write_log(run_path, **self.vehicle_log)
             return process or FakeProcess()
 
         def stop(started_process):
@@ -697,7 +962,9 @@ class RunTests(unittest.TestCase):
                          ["aux.tlog", "conditions.parm", "flight.tlog", "manifest.json", "result.json", "sitl.log",
                           "sweep-run.json"])
         self.assertEqual(json.loads((path / "sweep-run.json").read_text()), record)
-        self.assertEqual((record["format"], record["format_version"]), ("pll-sweep-run", 2))
+        self.assertEqual((record["format"], record["format_version"]), ("pll-sweep-run", 3))
+        self.assertEqual(record["vehicle_log"], {"file": None, "sha256": None, "bytes": None, "skipped_bytes": None,
+                                                 "modes": None, "error": "no vehicle log in sitl/logs"})
         self.assertEqual(record["suite"], {"name": "dev-sweep", "version": 1, "sha256": V1_FILE_SHA256,
                                            "plan_sha256": V1_PLAN_SHA256, "registered": True})
         self.assertEqual(record["controller"], {"kind": "baseline", "label": sweep.BASELINE_LABEL, "scripts_supplied": None})
@@ -804,6 +1071,33 @@ class RunTests(unittest.TestCase):
                 say=lambda text: None, run=lambda *a, **k: fake_run(*a, **dict(k, reservation=FakeReservation())))
         self.assertEqual((status, len(summary["runs"])), (0, 2), "after the first sweep ended, the second one runs")
 
+    def test_a_simulator_that_outlived_its_sweep_keeps_the_instance(self):
+        """B2, round 3, with the real reservation: the first sweep ended after a teardown that it could not
+        confirm, and released its locks. Its simulator is still alive and holds the "live" lock of the
+        instance, as every launcher does. A second sweep on another port stops before its folder."""
+        from lab import endpoint
+        data, identity = suite_and_id()
+        clean = {k: v for k, v in os.environ.items() if k not in ("SITL_LOCK_FILE", "SITL_ENDPOINT_LOCK_FILE")}
+        with mock.patch.dict(os.environ, dict(clean, XDG_RUNTIME_DIR=str(self.tmp / "runtime")), clear=True):
+            endpoint.Reservation(14741).release()  # the first sweep has gone: port and instance locks are free
+            live = endpoint.instance_live_lock_path(0)
+            leftover = subprocess.Popen(["sh", "-c", 'exec 8>>"$0"; flock -n 8 || exit 1; echo held; exec sleep 30',
+                                         str(live)], stdout=subprocess.PIPE, text=True)  # stands in for its arducopter
+            self.addCleanup(leftover.wait)
+            self.addCleanup(leftover.terminate)
+            self.assertEqual(leftover.stdout.readline().strip(), "held")
+            with self.assertRaisesRegex(RunFailure, "still alive on this network"):
+                sweep.sweep(data, identity, data["seeds"][:2], self.tmp / "second", max_minutes=110, port=14742,
+                            say=lambda text: None, run=lambda *a, **k: self.fail("no run may start"))
+            self.assertFalse((self.tmp / "second").exists())
+            leftover.terminate()
+            leftover.wait()
+            fake_run = self.runner()
+            summary, status = sweep.sweep(
+                data, identity, data["seeds"][:2], self.tmp / "second", max_minutes=110, port=14742,
+                say=lambda text: None, run=lambda *a, **k: fake_run(*a, **dict(k, reservation=FakeReservation())))
+        self.assertEqual((status, len(summary["runs"])), (0, 2), "the instance is free once that process is gone")
+
     def test_the_record_keeps_a_late_fault_request_out_of_the_injected_runs(self):
         """B3, round 2: the record of a run whose fault requests came after the touchdown says so, and the
         measured in-flight time of a real injection is its own field."""
@@ -812,13 +1106,48 @@ class RunTests(unittest.TestCase):
                     "confirmed": True, "confirmed_t_sim_s": confirmed}
         FakeFlight.result = observation(fault_actions=[action("on", 83.0, 83.0), action("off", 85.2, 85.3)])
         record = self.run_one(seed=5200)  # touchdown at 80.0, disarm at 83.0
-        self.assertEqual(record["fault_exposure"],
+        self.assertEqual(states(record["fault_exposure"]),
                          {"assigned": "gps_loss", "injected": "after_flight", "cleared": "confirmed", "complete": False})
-        self.assertIsNone(record["fault_in_flight_s"])
-        FakeFlight.result = observation(fault_actions=[action("on", 62.0, 62.1), action("off", 64.2, 64.3)])
+        self.assertEqual(record["fault_exposure"]["duration"]["status"], "unknown")
+        self.assertNotIn("fault_in_flight_s", record, "format 3 has no duration outside fault_exposure.duration")
+
+    def test_the_record_measures_a_fault_only_from_the_vehicle_log(self):
+        """B3 through the record: seed 5201 has a GPS loss. Its assigned duration comes from the suite."""
+        def action(phase, sent, confirmed):
+            return {"t_sim_s": sent, "param": "SIM_GPS1_ENABLE", "value": 0.0 if phase == "on" else 1.0, "phase": phase,
+                    "confirmed": confirmed is not None, "confirmed_t_sim_s": confirmed}
+        fault = sweep.conditions(suite()[0], 5201)["fault"]
+        self.assertEqual(fault["kind"], "gps_loss")
+        assigned, off = fault["duration_s"], 62.0 + fault["duration_s"]
+        self.assertLess(off, 79.0, "the made-up flight lands at 80.0 s, after the switch-off")
+        FakeFlight.result = observation(fault_actions=[action("on", 62.0, 62.1), action("off", off, off + 0.05)])
+        replies_only = self.run_one(seed=5201)["fault_exposure"]  # both replies came, and the fake SITL left no log
+        self.assertEqual((replies_only["injected"], replies_only["cleared"], replies_only["evidence"],
+                          replies_only["complete"]), ("confirmed", "confirmed", "replies", False))
+        self.assertEqual((replies_only["duration"]["status"], replies_only["duration"]["seconds"]), ("bound", None))
+        # Replies prove only: between zero and the time from the switch-on request (62.0 s) to the touchdown (80.0 s).
+        self.assertEqual((replies_only["duration"]["basis"], replies_only["duration"]["at_least_s"]), ("telemetry", 0.0))
+        self.assertAlmostEqual(replies_only["duration"]["at_most_s"], 18.0, places=5)
+        self.vehicle_log = {"params": [(24.5, "SIM_GPS1_ENABLE", 1.0), (62.02, "SIM_GPS1_ENABLE", 0.0),
+                                       (off + 0.02, "SIM_GPS1_ENABLE", 1.0)]}
+        self.out = self.tmp / "logged"
         record = self.run_one(seed=5201)
-        self.assertEqual((record["fault_exposure"]["injected"], record["fault_exposure"]["complete"]), ("confirmed", True))
-        self.assertAlmostEqual(record["fault_in_flight_s"], 2.2)
+        exposure = record["fault_exposure"]
+        self.assertEqual((exposure["evidence"], exposure["duration"]["status"], exposure["complete"]),
+                         ("vehicle_log", "measured", True))
+        self.assertAlmostEqual(exposure["duration"]["seconds"], assigned, places=5)
+        self.assertAlmostEqual(exposure["on_s"], 62.02)
+        self.assertEqual(exposure["duration"]["assigned_s"], assigned)
+        self.assertEqual((record["vehicle_log"]["file"], record["vehicle_log"]["error"]), ("sitl/logs/00000001.BIN", None))
+        self.assertEqual(len(record["vehicle_log"]["sha256"]), 64)
+        # The switch-off is missing from the log and its reply is lost: a bound, never a measured value.
+        self.vehicle_log = {"params": [(62.02, "SIM_GPS1_ENABLE", 0.0)]}
+        FakeFlight.result = observation(fault_actions=[action("on", 62.0, 62.1), action("off", off, None)])
+        self.out = self.tmp / "lost"
+        duration = self.run_one(seed=5201)["fault_exposure"]["duration"]
+        self.assertEqual((duration["status"], duration["seconds"]), ("bound", None))
+        self.assertAlmostEqual(duration["at_least_s"], assigned - 0.02, places=5)
+        self.assertAlmostEqual(duration["at_most_s"], 17.98, places=5)  # to the touchdown at 80.0 s
 
     def test_a_busy_port_stops_the_run_and_the_whole_batch(self):
         """B1: traffic on the port ends the batch. Later seeds do not probe the port again."""
@@ -899,7 +1228,10 @@ class RunTests(unittest.TestCase):
         controller = record["controller"]
         self.assertEqual(controller["kind"], "baseline")
         self.assertIn("not a controller result", controller["label"])
-        self.assertEqual(controller["takeover"], {"observed": False, "t_sim_s": None, "rule": sweep_flight.TAKEOVER_RULE})
+        takeover = controller["takeover"]
+        self.assertEqual((takeover["observed"], takeover["t_sim_s"], takeover["rule"], takeover["evidence"]),
+                         (False, None, sweep_flight.TAKEOVER_RULE, None))
+        self.assertIn("no script took control", takeover["detail"])
         self.assertEqual(controller["lua_errors"], ["Lua: /scripts/mine.lua:1: syntax error"])
         self.assertEqual([f["name"] for f in controller["scripts_supplied"]], ["mine.lua"])
         self.assertEqual(record["boot_params"]["SCR_USER1"], 20)
@@ -908,17 +1240,54 @@ class RunTests(unittest.TestCase):
         FakeFlight.result = observation(modes=[[None, 0], [20.0, 3], [70.0, 9]])
         self.assertEqual(self.run_one(seed=5206, scripts=snapshot)["outcome"]["class"], "failsafe")
 
-    def test_a_takeover_makes_it_a_lua_controller_run(self):
-        """B5: the label follows the observed takeover, not the --lua option."""
+    def test_guided_with_supplied_scripts_is_not_a_lua_run_without_requester_evidence(self):
+        """B5, round 3: GUIDED while armed and airborne plus any supplied script gave `controller.kind`
+        "lua". Nothing showed who asked for GUIDED. Now such a run is "unattributed": when the vehicle
+        left no log, and when its log names a ground station as the requester."""
         _, snapshot = self.scripts()
         FakeFlight.result = observation(takeover={"t_sim_s": 61.0, "mode": 4}, modes=[[None, 0], [20.0, 3], [61.0, 4]])
+        for name, log in (("no-log", None),
+                          ("gcs", {"modes": [(24.5, AUTO, GCS_COMMAND), (60.9, GUIDED, GCS_COMMAND)]})):
+            self.vehicle_log, self.out = log, self.tmp / name
+            record = self.run_one(scripts=snapshot)
+            controller = record["controller"]
+            self.assertEqual(controller["kind"], "unattributed", name)
+            self.assertNotIn("Lua controller", controller["label"])
+            self.assertIn("Not a controller result", controller["label"])
+            self.assertEqual((controller["takeover"]["observed"], controller["takeover"]["evidence"],
+                              controller["takeover"]["guided_seen_s"]), (False, None, 61.0))
+            self.assertEqual(record["outcome"]["class"], "landed_on_pad")
+        self.assertIn("reason GCS_COMMAND", controller["takeover"]["detail"])
+        data, identity = suite_and_id()
+        summary, _ = sweep.sweep(data, identity, data["seeds"][:2], self.tmp / "counted", max_minutes=110, lua=self.tmp / "my-scripts",
+                                 say=lambda text: None, run=self.runner(), reserve=FakeReservation)
+        self.assertEqual((summary["runs_with_lua_takeover"], summary["runs_unattributed"]), (0, 2))
+        self.assertEqual([run["controller"] for run in summary["runs"]], ["unattributed", "unattributed"])
+        self.assertIn("took control in 0 of 2 runs; 2 are unattributed", summary["label"])
+
+    def test_a_scripting_mode_request_in_the_vehicle_log_makes_it_a_lua_controller_run(self):
+        """B5: the label follows the vehicle's own record of who requested the mode, not the --lua option
+        and not the mode alone."""
+        _, snapshot = self.scripts()
+        FakeFlight.result = observation(takeover={"t_sim_s": 61.0, "mode": 4}, modes=[[None, 0], [20.0, 3], [61.0, 4]])
+        self.vehicle_log = {"modes": [(24.5, AUTO, GCS_COMMAND), (60.9, GUIDED, SCRIPTING), (75.0, LAND, SCRIPTING)]}
         record = self.run_one(scripts=snapshot)
         self.assertEqual(record["controller"]["kind"], "lua")
         self.assertIn("took control", record["controller"]["label"])
-        self.assertEqual(record["controller"]["takeover"]["t_sim_s"], 61.0)
+        takeover = record["controller"]["takeover"]
+        self.assertEqual((takeover["observed"], takeover["t_sim_s"]), (True, 60.9))
+        self.assertEqual((takeover["evidence"]["reason"], takeover["evidence"]["reason_name"], takeover["evidence"]["mode"]),
+                         (32, "SCRIPTING", GUIDED))
+        self.assertEqual(record["vehicle_log"]["modes"], [[24.5, AUTO, GCS_COMMAND], [60.9, GUIDED, SCRIPTING],
+                                                          [75.0, LAND, SCRIPTING]])
         self.assertEqual(record["outcome"]["class"], "landed_on_pad", "a mode change by the controller is no failsafe")
-        # The same observation without supplied scripts can never be a Lua run.
+        # The same log without supplied scripts can never be a Lua run.
         self.assertEqual(self.run_one(seed=5206)["controller"]["kind"], "baseline")
+        # A failsafe LAND in a run with scripts: the autopilot changed the mode. Baseline rules, class failsafe.
+        self.vehicle_log = {"modes": [(24.5, AUTO, GCS_COMMAND), (70.0, LAND, EKF_FAILSAFE)]}
+        FakeFlight.result = observation(modes=[[None, 0], [20.0, 3], [70.0, 9]])
+        record = self.run_one(seed=5205, scripts=snapshot)
+        self.assertEqual((record["controller"]["kind"], record["outcome"]["class"]), ("baseline", "failsafe"))
 
     def test_scripts_are_staged_once_and_the_copies_are_what_flies(self):
         """B5: one snapshot for the sweep, hashed after the copy, read-only, with no link to the originals."""
