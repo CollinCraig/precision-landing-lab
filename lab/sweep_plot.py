@@ -256,10 +256,10 @@ def _apply_rules(folder, record):
         refused = _lua_label_refused(record) if kind == "lua" else None
         if refused:
             kind, detail, source = "unattributed", f"Lua label of the record refused: {refused}", "record, Lua label refused"
-        exposure, weak, digests = _fault_claim(folder, record)
+        exposure, weak, digests, log_alone = _fault_claim(folder, record)
         record["shown"] = {"kind": kind, "exposure": exposure, "source": source, "detail": detail,
                            "lua_refused": bool(refused), "duration_refused": weak == "refused",
-                           "duration_replaced": weak == "replaced", "log_mismatch": digests}
+                           "duration_replaced": weak == "replaced", "log_mismatch": digests, "log_alone": log_alone}
     else:
         scripts, fault = bool(controller["scripts_supplied"]), record["conditions"]["fault"]
         timeline, actions = record.get("timeline_sim_s"), record.get("fault_actions")
@@ -284,6 +284,7 @@ def _apply_rules(folder, record):
     record["shown"].setdefault("duration_refused", False)
     record["shown"].setdefault("duration_replaced", False)
     record["shown"].setdefault("log_mismatch", None)
+    record["shown"].setdefault("log_alone", None)
 
 
 def _lua_label_refused(record):
@@ -329,29 +330,105 @@ def _without_log(record):
     return sweep_flight.exposure(fault, actions, sweep_flight.flight_end(timeline), None)
 
 
-def _actions_from_log(fault, params):
-    """The parameter requests of a fault, rebuilt from the vehicle log for a record that lost its action
-    list, or None when the log does not show every part of the fault switched on.
+def _log_alone(record, params):
+    """The fault exposure of a format 3 record that lost its action list, from the vehicle log alone, and
+    one sentence that says why whenever that exposure is not what the scorer gives from the log.
+    (None, sentence) when the log never shows a parameter of the fault away from its switch-off value.
 
-    The switch-on of a parameter is its first PARM record, after its entry in the parameter list at the
-    log start, with another value than the switch-off value. No request time is known, so each switch-off
-    is given as requested at an unknown time: the current rule then measures a duration only when the log
-    itself holds the end of the fault, and gives a bound otherwise."""
+    Without the action list nothing says when the sweep asked for the fault, or for what. So the log
+    itself must show the assigned fault, in the flight, before a duration is measured or whole:
+      the fault   The switch-on of a parameter is its first PARM record, after its entry in the parameter
+                  list at the log start, with the ASSIGNED switch-on value: same parameter, value and sign,
+                  within the tolerance of the scorer. Any other value is another fault, for example a GPS
+                  glitch in another direction. The longitude part of a GPS glitch depends on the latitude;
+                  it is computed with SIM_OPOS_LAT of the log, and cannot be checked without it.
+      the flight  The fault must be switched on inside the flight window, which runs from the takeoff to
+                  the end of the flight (the end of the observation when no touchdown or disarm was seen).
+    With both, the current rule scores the rebuilt requests. No request time is known, so each switch-off
+    is given as requested at an unknown time: a duration is measured only when the log holds the end of
+    the fault, and is a bound otherwise.
+
+    In every other case nothing is measured and nothing is whole. The duration is a bound (at least 0 s,
+    at most the overlap) when the time with a fault parameter away from its switch-off value overlaps
+    the flight window, and unknown when it does not. The injection counts as confirmed only when the log
+    shows the assigned values."""
+    exposure, fault, timeline = record["fault_exposure"], record["conditions"]["fault"], record["timeline_sim_s"]
+    latitude = next((value for _, name, value in params if name == "SIM_OPOS_LAT" and _finite(value)), None)
     try:
-        offs = sweep_flight.fault_actions(fault, 0.0)[1]
+        ons, offs = sweep_flight.fault_actions(fault, 0.0 if latitude is None else latitude)
+        by_latitude = {name for (name, value), (_, other) in zip(ons, sweep_flight.fault_actions(fault, 60.0)[0])
+                       if latitude is None and value != other}
     except (KeyError, TypeError, ValueError):
-        return None
-    actions = []
-    for name, off_value in offs:
-        own = [(t, value) for t, logged_name, value in params if logged_name == name]
-        on = next(((t, value) for t, value in own[1:]
-                   if not math.isclose(value, off_value, rel_tol=1e-5, abs_tol=1e-9)), None)
-        if on is None:
-            return None
-        actions.append({"t_sim_s": on[0], "param": name, "value": on[1], "phase": "on", "confirmed": False,
-                        "confirmed_t_sim_s": None})
-    return actions + [{"t_sim_s": None, "param": name, "value": off_value, "phase": "off", "confirmed": False,
-                       "confirmed_t_sim_s": None} for name, off_value in offs] if actions else None
+        return None, "the assigned fault of the record cannot be read"
+    start, end = timeline.get("airborne_s"), sweep_flight.flight_end(timeline)
+    end = end if end is not None else timeline.get("end_s")
+    end = end if _finite(end) else math.inf
+
+    def weak(status, at_most, injected, reason):
+        bound = status == "bound"
+        return dict(exposure, injected=injected, complete=False, evidence="vehicle_log", on_s=None, off_s=None,
+                    duration={"status": status, "basis": "vehicle_log_and_requests" if bound else None,
+                              "seconds": None, "at_least_s": 0.0 if bound else None,
+                              "at_most_s": None if not bound or math.isinf(at_most) else round(at_most, 6),
+                              "assigned_s": fault.get("duration_s")}), reason
+
+    def in_flight(low, high):
+        return max(0.0, min(high, end) - max(low, start))
+
+    # The time with any parameter of the fault away from its switch-off value, as (from, to) spans.
+    off_values, away, since, spans = dict(offs), {}, None, []
+    for t, name, value in params:
+        if name in off_values:
+            away[name] = not sweep_flight._same(value, off_values[name])
+            if since is None and any(away.values()):
+                since = t
+            elif since is not None and not any(away.values()):
+                spans.append((since, t))
+                since = None
+    if since is not None:
+        spans.append((since, math.inf))
+    if not spans:
+        return None, "the vehicle log never shows a parameter of the assigned fault switched on"
+    if not _finite(start):
+        return weak("unknown", None, "unconfirmed",
+                    "the timeline has no takeoff, so nothing places the logged fault in the flight")
+    found, missing = [], None
+    for name, value in ons:
+        own = [(t, logged) for t, logged_name, logged in params if logged_name == name]
+        on = None if name in by_latitude else next((t for t, logged in own[1:] if sweep_flight._same(logged, value)), None)
+        if on is None and missing is None:
+            seen = next((logged for _, logged in own[1:] if not sweep_flight._same(logged, off_values[name])), None)
+            missing = (f"the vehicle log holds no SIM_OPOS_LAT, so the assigned value of {name} cannot be checked"
+                       if name in by_latitude else
+                       f"the vehicle log never shows {name} at its assigned switch-on value {value:.6g}"
+                       + ("" if seen is None else f" (it shows {seen:.6g})"))
+        found.append((on, name, value))
+    if missing:
+        overlap = sum(in_flight(low, high) for low, high in spans)
+        if overlap > 0:
+            return weak("bound", overlap, "unconfirmed", missing + "; a parameter of the fault had another value "
+                        "than its switch-off value during the flight")
+        return weak("unknown", None, "unconfirmed", missing)
+    rebuilt = [{"t_sim_s": on, "param": name, "value": value, "phase": "on", "confirmed": False,
+                "confirmed_t_sim_s": None} for on, name, value in found]
+    rebuilt += [{"t_sim_s": None, "param": name, "value": value, "phase": "off", "confirmed": False,
+                 "confirmed_t_sim_s": None} for name, value in offs]
+    again = sweep_flight.exposure(fault, rebuilt, sweep_flight.flight_end(timeline), params)
+    again["evidence"] = "vehicle_log"  # the log alone gave this result
+    on_s, off_s = again["on_s"], again["off_s"]
+    if on_s is None:
+        return again, "the vehicle log shows the assigned fault switched on only at or after the end of the flight"
+    if on_s >= start:
+        return again, None
+    if off_s is not None and off_s <= start:
+        return weak("unknown", None, "unconfirmed", f"the assigned fault was on from {on_s:.3f} s to {off_s:.3f} s in "
+                    f"the vehicle log, before the takeoff at {start:.3f} s, and not in the flight")
+    overlap = in_flight(on_s, math.inf if off_s is None else off_s)
+    reason = (f"the assigned fault was switched on at {on_s:.3f} s in the vehicle log, before the takeoff at "
+              f"{start:.3f} s")
+    if overlap > 0:
+        return weak("bound", overlap, again["injected"], reason)
+    return weak("unknown", None, "unconfirmed", reason)
 
 
 def _open_window(exposure, timeline):
@@ -399,7 +476,8 @@ def _fault_claim(folder, record):
     applied to the PARM records of that log, and its result is shown, never the duration in the record:
     a record written under an earlier rule can hold a duration that its own log contradicts. "replaced"
     says that the status, the seconds or `complete` of the record differ from the result of the log.
-    A record without its action list is scored from the log alone (_actions_from_log). When the log
+    A record without its action list is scored from the log alone (_log_alone): a measured or whole
+    duration then needs the assigned switch-on values in the log, inside the flight window. When the log
     cannot be scored (no timeline, or the log does not show the switch-on), a strong claim of the record
     becomes unknown: that is "refused".
 
@@ -416,34 +494,36 @@ def _fault_claim(folder, record):
     exposure, fault = record["fault_exposure"], record["conditions"]["fault"]
     duration = exposure.get("duration") or {}
     if fault["kind"] == "none":
-        return exposure, False, None
+        return exposure, False, None, None
     actions, timeline = record.get("fault_actions"), record.get("timeline_sim_s")
     named = (record.get("vehicle_log") or {}).get("sha256")
     claims = duration.get("status") in ("measured", "until_flight_end") or bool(exposure.get("complete"))
     log = vehicle_log.evidence(folder / record["run_id"]) if named else None
     if log is not None and log["params"] is not None:
         if log["sha256"] != named:
-            return _without_log(record), "mismatch", [str(named), log["sha256"]]
-        rebuilt = actions if actions is not None else _actions_from_log(fault, log["params"])
-        if rebuilt is not None and timeline is not None:
-            again = sweep_flight.exposure(fault, rebuilt, sweep_flight.flight_end(timeline), log["params"])
-            if actions is None:
-                again["evidence"] = "vehicle_log"  # the log alone gave this result
+            return _without_log(record), "mismatch", [str(named), log["sha256"]], None
+        again = reason = None
+        if timeline is not None and actions is not None:
+            again = sweep_flight.exposure(fault, actions, sweep_flight.flight_end(timeline), log["params"])
+        elif timeline is not None:
+            again, reason = _log_alone(record, log["params"])
+        if again is not None:
             again = _open_window(again, timeline)
             same = (again["duration"]["status"] == duration.get("status")
                     and again["duration"]["seconds"] == duration.get("seconds")
                     and bool(again["complete"]) == bool(exposure.get("complete")))
-            return again, False if same else "replaced", None
+            unknown = reason is not None and again["duration"]["status"] == "unknown" and claims
+            return again, "refused" if unknown else False if same else "replaced", None, reason
         if claims:  # the log is there and cannot be scored: the saved claim has no check and is not shown
-            return dict(_without_log(record), complete=False), "refused", None
-        return exposure, False, None
+            return dict(_without_log(record), complete=False), "refused", None, reason
+        return exposure, False, None, reason
     if not claims:
-        return exposure, False, None
+        return exposure, False, None, None
     by_log = duration["basis"] == "vehicle_log" if "basis" in duration else exposure.get("evidence") == "vehicle_log"
     if by_log and named and _claim_holds(record):
         kept = _open_window(exposure, timeline)
-        return kept, False if kept is exposure else "refused", None
-    return _without_log(record), "refused", None
+        return kept, False if kept is exposure else "refused", None, None
+    return _without_log(record), "refused", None, None
 
 
 def _evidence(folder, records):
@@ -534,6 +614,7 @@ def statistics(records, context=None):
             "duration_replaced": sorted(r["run_id"] for r in records if r["shown"]["duration_replaced"]),
             "log_mismatch": sorted([r["run_id"]] + r["shown"]["log_mismatch"] for r in records
                                    if r["shown"]["log_mismatch"]),
+            "log_alone": sorted([r["run_id"], r["shown"]["log_alone"]] for r in records if r["shown"]["log_alone"]),
             "attribution": attribution,
             "attribution_sources": sorted({r["shown"]["source"] for r in records}),
             # A format 2 class was decided under the earlier rule. A run that the vehicle log now gives to
@@ -693,6 +774,12 @@ def write_tables(records, stats, out):
                       "times, or unknown, and no whole duration:"]
             lines += [f"- SHA-256 mismatch in {run_id}: the record names `{named}`, the log in the run folder has "
                       f"`{found}`." for run_id, named, found in stats["log_mismatch"]]
+        if stats["log_alone"]:
+            lines += ["", f"**The fault duration of {len(stats['log_alone'])} records without an action list is not "
+                      "measured from the vehicle log.** Such a record gets a measured or whole duration only when its "
+                      "log shows the assigned switch-on values inside the flight window (takeoff to the end of the "
+                      "flight). These runs have a bound when the logged change overlaps that window, or unknown:"]
+            lines += [f"- Vehicle log alone in {run_id}: {reason}." for run_id, reason in stats["log_alone"]]
     else:
         lines += ["", "These are format 1 records. The columns show the fault that each seed assigned. Format 1 cannot "
                   "prove that each switch-on request got its own reply, so the columns do not claim an injection."]

@@ -626,6 +626,85 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual(stats["duration_refused"], ["SYNTHETIC-002"])
         self.assertNotIn("20.0", [row["fault_duration_s"] for row in rows])
 
+    # --- round 4 review: the log alone, without the action list ---------------------------------------
+    def log_alone_sweep(self, name, records, logs):
+        """Write format 3 records without their action lists, each beside the log that it names."""
+        for index, (record, params) in enumerate(zip(records, logs)):
+            record.pop("fault_actions", None)
+            record["vehicle_log"]["sha256"] = self.digest_of(f"{name}-log-{index}", params)
+        folder = self.tmp / name
+        write_sweep(folder, records)
+        for record, params in zip(records, logs):
+            write_log(folder / record["run_id"], params=params)
+        return folder
+
+    def test_the_log_alone_measures_no_fault_that_was_not_on_in_the_flight(self):
+        """Round 4 review, wrong time: without the action list, a GPS loss that was switched on at 10 s and
+        cleared at 11 s got 1 s measured and whole, although the vehicle armed at 40 s and took off at 44 s.
+        The fault must be switched on inside the flight window. A fault that ended before the takeoff is
+        unknown, and one that was switched on before the takeoff and ended in the flight is a bound."""
+        logs = [[(5.0, "SIM_GPS1_ENABLE", 1.0), (10.0, "SIM_GPS1_ENABLE", 0.0), (11.0, "SIM_GPS1_ENABLE", 1.0)],
+                [(5.0, "SIM_GPS1_ENABLE", 1.0), (43.5, "SIM_GPS1_ENABLE", 0.0), (44.5, "SIM_GPS1_ENABLE", 1.0)],
+                self.CLEARED_AFTER_1_S]                                           # on at 60 s, in the flight
+        folder = self.log_alone_sweep("wrong-time", self.gps_loss_records(3, "to_end"), logs)
+        summary, rows = self.tables(folder)
+        # 9a46c34c: measured, 1.0 and True for all three records
+        self.assertEqual([row["fault_duration_status"] for row in rows], ["unknown", "bound", "measured"])
+        self.assertEqual([row["fault_duration_s"] for row in rows], ["", "", "1.0"])
+        self.assertEqual([row["fault_whole_duration"] for row in rows], ["False", "False", "True"])
+        self.assertEqual((rows[1]["fault_duration_at_least_s"], rows[1]["fault_duration_at_most_s"]), ("0.0", "0.5"))
+        self.assertEqual([row["fault_injected"] for row in rows], ["unconfirmed", "confirmed", "confirmed"])
+        stats = self.stats(folder)
+        self.assertEqual(stats["duration_refused"], ["SYNTHETIC-000"])
+        self.assertEqual([run_id for run_id, _ in stats["log_alone"]], ["SYNTHETIC-000", "SYNTHETIC-001"])
+        self.assertIn("- Vehicle log alone in SYNTHETIC-000: the assigned fault was on from 10.000 s to 11.000 s in the "
+                      "vehicle log, before the takeoff at 44.000 s, and not in the flight.", summary)
+        self.assertIn("- Vehicle log alone in SYNTHETIC-001: the assigned fault was switched on at 43.500 s in the "
+                      "vehicle log, before the takeoff at 44.000 s.", summary)
+        self.assertIn("| GPS loss | 3 | 2 | 1 | 0 | 1 | 1 |", summary)
+
+    def test_the_log_alone_measures_only_the_assigned_fault_values(self):
+        """Round 4 review, wrong fault: without the action list, a 10 m GPS glitch assigned at 45 degrees got
+        1 s measured and whole from logged X and Y values of -0.01, both opposite in sign to the assignment.
+        The log must show the assigned switch-on values. Another value in the flight is a bound at most, and
+        the longitude part cannot be checked without the latitude of the log (SIM_OPOS_LAT)."""
+        records = [synthetic_record(index, 0.1, 0.0, fault="gps_glitch") for index in range(4)]
+        for record in records:
+            record["conditions"]["fault"].update(offset_m=10.0, bearing_deg=45.0, duration_s=1.0)
+            record["fault_exposure"].update(on_s=60.0, off_s=61.0, complete=True, cleared="not_sent")
+            record["fault_exposure"]["duration"].update(seconds=1.0, assigned_s=1.0)
+        latitude = -35.363262
+        north, east = sweep_plot.sweep_flight.fault_actions(records[0]["conditions"]["fault"], latitude)[0]
+        self.assertTrue(north[1] > 0 and east[1] > 0)   # 45 degrees: north and east, both positive
+
+        def glitch(x, y, start=(5.0, "SIM_OPOS_LAT", latitude)):
+            return [start, (5.0, "SIM_GPS1_GLTCH_X", 0.0), (5.0, "SIM_GPS1_GLTCH_Y", 0.0),
+                    (60.0, "SIM_GPS1_GLTCH_X", x), (60.0, "SIM_GPS1_GLTCH_Y", y),
+                    (61.0, "SIM_GPS1_GLTCH_X", 0.0), (61.0, "SIM_GPS1_GLTCH_Y", 0.0)]
+        logs = [glitch(-0.01, -0.01),                                  # the review's case: the wrong direction
+                glitch(north[1], -east[1]),                            # one part with the wrong sign
+                glitch(north[1], east[1]),                             # the assigned glitch
+                glitch(north[1], east[1], start=(5.0, "SIM_WIND_SPD", 1.0))]   # no latitude in the log
+        folder = self.log_alone_sweep("wrong-fault", records, logs)
+        summary, rows = self.tables(folder)
+        # 9a46c34c: measured, 1.0 and True for all four records
+        self.assertEqual([row["fault_duration_status"] for row in rows], ["bound", "bound", "measured", "bound"])
+        self.assertEqual([row["fault_duration_s"] for row in rows], ["", "", "1.0", ""])
+        self.assertEqual([row["fault_whole_duration"] for row in rows], ["False", "False", "True", "False"])
+        self.assertEqual([(row["fault_duration_at_least_s"], row["fault_duration_at_most_s"]) for row in rows],
+                         [("0.0", "1.0"), ("0.0", "1.0"), ("", ""), ("0.0", "1.0")])
+        self.assertEqual([row["fault_injected"] for row in rows], ["unconfirmed", "unconfirmed", "confirmed", "unconfirmed"])
+        stats = self.stats(folder)
+        self.assertEqual([run_id for run_id, _ in stats["log_alone"]], ["SYNTHETIC-000", "SYNTHETIC-001", "SYNTHETIC-003"])
+        self.assertIn("- Vehicle log alone in SYNTHETIC-000: the vehicle log never shows SIM_GPS1_GLTCH_X at its assigned "
+                      "switch-on value 6.35205e-05 (it shows -0.01); a parameter of the fault had another value than "
+                      "its switch-off value during the flight.", summary)
+        self.assertIn("- Vehicle log alone in SYNTHETIC-001: the vehicle log never shows SIM_GPS1_GLTCH_Y at its assigned "
+                      "switch-on value", summary)
+        self.assertIn("- Vehicle log alone in SYNTHETIC-003: the vehicle log holds no SIM_OPOS_LAT, so the assigned value "
+                      "of SIM_GPS1_GLTCH_Y cannot be checked;", summary)
+        self.assertIn("| GPS glitch | 4 | 1 | 1 | 0 | 3 | 1 |", summary)
+
     def test_a_saved_measured_claim_needs_its_two_log_times_when_the_log_is_absent(self):
         """Round 3 review, item 3: with no log in the run folder, a record that says "measured" with `on_s`
         and `off_s` null was shown as measured and whole. A saved measured claim needs both times, in order,
