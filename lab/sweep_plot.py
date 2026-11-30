@@ -256,10 +256,10 @@ def _apply_rules(folder, record):
         refused = _lua_label_refused(record) if kind == "lua" else None
         if refused:
             kind, detail, source = "unattributed", f"Lua label of the record refused: {refused}", "record, Lua label refused"
-        exposure, weak = _fault_claim(folder, record)
+        exposure, weak, digests = _fault_claim(folder, record)
         record["shown"] = {"kind": kind, "exposure": exposure, "source": source, "detail": detail,
                            "lua_refused": bool(refused), "duration_refused": weak == "refused",
-                           "duration_replaced": weak == "replaced"}
+                           "duration_replaced": weak == "replaced", "log_mismatch": digests}
     else:
         scripts, fault = bool(controller["scripts_supplied"]), record["conditions"]["fault"]
         timeline, actions = record.get("timeline_sim_s"), record.get("fault_actions")
@@ -283,6 +283,7 @@ def _apply_rules(folder, record):
     record["shown"].setdefault("lua_refused", False)
     record["shown"].setdefault("duration_refused", False)
     record["shown"].setdefault("duration_replaced", False)
+    record["shown"].setdefault("log_mismatch", None)
 
 
 def _lua_label_refused(record):
@@ -312,43 +313,137 @@ def _lua_label_refused(record):
     return None
 
 
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _without_log(record):
+    """The fault exposure that the current rule gives a format 3 record with no vehicle log: a bound from
+    its request times, or unknown. Never measured and never complete."""
+    exposure, fault = record["fault_exposure"], record["conditions"]["fault"]
+    actions, timeline = record.get("fault_actions"), record.get("timeline_sim_s")
+    if actions is None or timeline is None:
+        return dict(exposure, complete=False, evidence="replies", on_s=None, off_s=None,
+                    duration={"status": "unknown", "basis": None, "seconds": None, "at_least_s": None,
+                              "at_most_s": None, "assigned_s": fault.get("duration_s")})
+    return sweep_flight.exposure(fault, actions, sweep_flight.flight_end(timeline), None)
+
+
+def _actions_from_log(fault, params):
+    """The parameter requests of a fault, rebuilt from the vehicle log for a record that lost its action
+    list, or None when the log does not show every part of the fault switched on.
+
+    The switch-on of a parameter is its first PARM record, after its entry in the parameter list at the
+    log start, with another value than the switch-off value. No request time is known, so each switch-off
+    is given as requested at an unknown time: the current rule then measures a duration only when the log
+    itself holds the end of the fault, and gives a bound otherwise."""
+    try:
+        offs = sweep_flight.fault_actions(fault, 0.0)[1]
+    except (KeyError, TypeError, ValueError):
+        return None
+    actions = []
+    for name, off_value in offs:
+        own = [(t, value) for t, logged_name, value in params if logged_name == name]
+        on = next(((t, value) for t, value in own[1:]
+                   if not math.isclose(value, off_value, rel_tol=1e-5, abs_tol=1e-9)), None)
+        if on is None:
+            return None
+        actions.append({"t_sim_s": on[0], "param": name, "value": on[1], "phase": "on", "confirmed": False,
+                        "confirmed_t_sim_s": None})
+    return actions + [{"t_sim_s": None, "param": name, "value": off_value, "phase": "off", "confirmed": False,
+                       "confirmed_t_sim_s": None} for name, off_value in offs] if actions else None
+
+
+def _open_window(exposure, timeline):
+    """A measured duration becomes a bound when the timeline has a takeoff and no end at all (no touchdown,
+    no disarm, no end of the observation): nothing shows how much of the logged fault time was in flight."""
+    duration = exposure.get("duration") or {}
+    if (not timeline or timeline.get("airborne_s") is None or sweep_flight.credit_end(timeline) is not None
+            or duration.get("status") != "measured"):
+        return exposure
+    return dict(exposure, complete=False,
+                duration=dict(duration, status="bound", basis="vehicle_log_and_requests", seconds=None,
+                              at_least_s=0.0, at_most_s=duration.get("seconds")))
+
+
+def _claim_holds(record):
+    """Whether the strong fault claim saved in a format 3 record agrees with the record's own numbers.
+
+    A measured duration needs finite `on_s` and `off_s` in order, not after the end of the flight, whose
+    difference is the saved seconds at the six decimals of the scorer. A duration to the end of the flight
+    needs a finite `on_s` and the end of the flight in the timeline, with the same agreement. `complete`
+    must be what the current rule gives: measured, and within the tolerance of the assigned duration."""
+    exposure, fault = record["fault_exposure"], record["conditions"]["fault"]
+    duration, timeline = exposure.get("duration") or {}, record.get("timeline_sim_s")
+    status, seconds, on_s, off_s = duration.get("status"), duration.get("seconds"), exposure.get("on_s"), exposure.get("off_s")
+    end = sweep_flight.flight_end(timeline) if isinstance(timeline, dict) else None
+    if status == "measured":
+        sound = (_finite(on_s) and _finite(off_s) and _finite(seconds) and on_s <= off_s
+                 and (end is None or (_finite(end) and off_s <= end)) and round(off_s - on_s, 6) == round(seconds, 6))
+    elif status == "until_flight_end":
+        sound = (_finite(on_s) and _finite(seconds) and _finite(end) and on_s <= end
+                 and round(end - on_s, 6) == round(seconds, 6))
+    else:
+        sound = True  # only `complete` is claimed, and it needs a measured duration
+    assigned = fault.get("duration_s")
+    whole = status == "measured" and sound and (
+        assigned is None or (_finite(assigned) and abs(seconds - assigned) <= sweep_flight.DURATION_TOLERANCE_S))
+    return sound and bool(exposure.get("complete")) == whole
+
+
 def _fault_claim(folder, record):
-    """The fault exposure of a format 3 record that the plotter may show, and what became of the claim
-    in the record (B3): False (kept), "replaced" or "refused".
+    """The fault exposure of a format 3 record that the plotter may show, what became of the claim in the
+    record (B3): False (kept), "replaced", "refused" or "mismatch", and for a mismatch the two digests.
 
     When the vehicle log that the record names is in the run folder (same SHA-256), the current rule is
     applied to the PARM records of that log, and its result is shown, never the duration in the record:
     a record written under an earlier rule can hold a duration that its own log contradicts. "replaced"
     says that the status, the seconds or `complete` of the record differ from the result of the log.
+    A record without its action list is scored from the log alone (_actions_from_log). When the log
+    cannot be scored (no timeline, or the log does not show the switch-on), a strong claim of the record
+    becomes unknown: that is "refused".
 
-    Without that log, a measured duration, a duration to the end of the flight and `complete` need the
-    vehicle log as their basis in the record. A record that makes such a claim without naming its
-    vehicle log, or from replies, gets the result of the current rule with no log instead: a bound from
-    its request times, or unknown. That is "refused"."""
+    When the run folder holds a readable log with another SHA-256 than the record names, nothing in the
+    folder supports the record: the result of the current rule with no log is shown (a bound from the
+    request times, or unknown). That is "mismatch", whatever the record claims.
+
+    Without a log, a measured duration, a duration to the end of the flight and `complete` need the
+    vehicle log as their basis in the record, the hash of that log, and numbers that agree with each other
+    (_claim_holds). A record that makes such a claim otherwise gets the result of the current rule with no
+    log instead. That is "refused".
+
+    In each case a measured duration in a timeline with a takeoff and no end is shown as a bound."""
     exposure, fault = record["fault_exposure"], record["conditions"]["fault"]
     duration = exposure.get("duration") or {}
     if fault["kind"] == "none":
-        return exposure, False
+        return exposure, False, None
     actions, timeline = record.get("fault_actions"), record.get("timeline_sim_s")
     named = (record.get("vehicle_log") or {}).get("sha256")
-    if named and actions is not None and timeline is not None:
-        log = vehicle_log.evidence(folder / record["run_id"])
-        if log["params"] is not None and log["sha256"] == named:
-            again = sweep_flight.exposure(fault, actions, sweep_flight.flight_end(timeline), log["params"])
+    claims = duration.get("status") in ("measured", "until_flight_end") or bool(exposure.get("complete"))
+    log = vehicle_log.evidence(folder / record["run_id"]) if named else None
+    if log is not None and log["params"] is not None:
+        if log["sha256"] != named:
+            return _without_log(record), "mismatch", [str(named), log["sha256"]]
+        rebuilt = actions if actions is not None else _actions_from_log(fault, log["params"])
+        if rebuilt is not None and timeline is not None:
+            again = sweep_flight.exposure(fault, rebuilt, sweep_flight.flight_end(timeline), log["params"])
+            if actions is None:
+                again["evidence"] = "vehicle_log"  # the log alone gave this result
+            again = _open_window(again, timeline)
             same = (again["duration"]["status"] == duration.get("status")
                     and again["duration"]["seconds"] == duration.get("seconds")
                     and bool(again["complete"]) == bool(exposure.get("complete")))
-            return again, False if same else "replaced"
-    if not (duration.get("status") in ("measured", "until_flight_end") or exposure.get("complete")):
-        return exposure, False
+            return again, False if same else "replaced", None
+        if claims:  # the log is there and cannot be scored: the saved claim has no check and is not shown
+            return dict(_without_log(record), complete=False), "refused", None
+        return exposure, False, None
+    if not claims:
+        return exposure, False, None
     by_log = duration["basis"] == "vehicle_log" if "basis" in duration else exposure.get("evidence") == "vehicle_log"
-    if by_log and named:
-        return exposure, False
-    if actions is None or timeline is None:
-        return dict(exposure, complete=False, evidence="replies", on_s=None, off_s=None,
-                    duration={"status": "unknown", "basis": None, "seconds": None, "at_least_s": None,
-                              "at_most_s": None, "assigned_s": fault.get("duration_s")}), "refused"
-    return sweep_flight.exposure(fault, actions, sweep_flight.flight_end(timeline), None), "refused"
+    if by_log and named and _claim_holds(record):
+        kept = _open_window(exposure, timeline)
+        return kept, False if kept is exposure else "refused", None
+    return _without_log(record), "refused", None
 
 
 def _evidence(folder, records):
@@ -437,6 +532,8 @@ def statistics(records, context=None):
             "lua_refused": sorted(r["run_id"] for r in records if r["shown"]["lua_refused"]),
             "duration_refused": sorted(r["run_id"] for r in records if r["shown"]["duration_refused"]),
             "duration_replaced": sorted(r["run_id"] for r in records if r["shown"]["duration_replaced"]),
+            "log_mismatch": sorted([r["run_id"]] + r["shown"]["log_mismatch"] for r in records
+                                   if r["shown"]["log_mismatch"]),
             "attribution": attribution,
             "attribution_sources": sorted({r["shown"]["source"] for r in records}),
             # A format 2 class was decided under the earlier rule. A run that the vehicle log now gives to
@@ -589,6 +686,13 @@ def write_tables(records, stats, out):
             lines += ["", f"**The fault duration of {len(stats['duration_replaced'])} records was replaced.** The vehicle "
                       "log in the run folder gives another duration than these records hold. The duration from the log "
                       "is shown: " + ", ".join(stats["duration_replaced"]) + "."]
+        if stats["log_mismatch"]:
+            lines += ["", f"**The vehicle log of {len(stats['log_mismatch'])} records is not the log that the record "
+                      "names.** The log in the run folder has another SHA-256, so it proves nothing about the record, "
+                      "and the fault duration in the record is not shown. These runs have a bound from their request "
+                      "times, or unknown, and no whole duration:"]
+            lines += [f"- SHA-256 mismatch in {run_id}: the record names `{named}`, the log in the run folder has "
+                      f"`{found}`." for run_id, named, found in stats["log_mismatch"]]
     else:
         lines += ["", "These are format 1 records. The columns show the fault that each seed assigned. Format 1 cannot "
                   "prove that each switch-on request got its own reply, so the columns do not claim an injection."]

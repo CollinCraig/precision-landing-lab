@@ -40,7 +40,8 @@ def synthetic_record(index, east, north, cls="landed_on_pad", fault="none", inje
                 {"assigned": fault, "injected": injected, "cleared": injected, "complete": injected == "confirmed"})
     if version == 3:
         measured = fault != "none" and injected == "confirmed"
-        exposure.update(evidence="none" if fault == "none" else "vehicle_log", on_s=None, off_s=None, duration={
+        exposure.update(evidence="none" if fault == "none" else "vehicle_log", on_s=60.0 if measured else None,
+                        off_s=62.0 if measured else None, duration={
             "status": "none" if fault == "none" else "measured" if measured else "unknown",
             "basis": "vehicle_log" if measured else None,
             "seconds": 2.0 if measured else None, "at_least_s": None, "at_most_s": None,
@@ -395,7 +396,7 @@ class StatisticsTests(unittest.TestCase):
                    synthetic_record(2, 0.1, 0.0, fault="gps_loss", injected="not_sent"),     # it disarmed first
                    synthetic_record(3, 9.0, 0.0, "failsafe", fault="gps_loss"),
                    synthetic_record(4, 0.1, 0.0)]
-        records[3]["fault_exposure"].update(cleared="not_sent", complete=False)  # it landed during the fault
+        records[3]["fault_exposure"].update(cleared="not_sent", complete=False, on_s=78.6, off_s=None)  # it landed during the fault
         records[3]["fault_exposure"]["duration"].update(status="until_flight_end", seconds=1.4)
         folder = self.tmp / "exposure"
         write_sweep(folder, records)
@@ -491,6 +492,8 @@ class StatisticsTests(unittest.TestCase):
         for record in records:
             record["conditions"]["fault"]["duration_s"] = 3.0
             record["fault_actions"] = [action("on", 60.0), action("off", 63.0)]
+            record["fault_exposure"].update(on_s=60.0, off_s=63.0)
+            record["fault_exposure"]["duration"].update(seconds=3.0, assigned_s=3.0)
         # What the earlier code wrote for a run whose log could not be read: measured and whole, from replies.
         records[0]["fault_exposure"].update(evidence="replies")
         del records[0]["fault_exposure"]["duration"]["basis"]
@@ -533,14 +536,141 @@ class StatisticsTests(unittest.TestCase):
         for record in records:
             write_log(folder / record["run_id"], params=params)   # the same bytes in every run folder
         summary, rows = self.tables(folder)
-        self.assertEqual([float(row["fault_duration_s"]) for row in rows], [1.0, 20.0, 1.0])
-        self.assertEqual([row["fault_duration_status"] for row in rows], ["measured", "until_flight_end", "measured"])
+        self.assertEqual([row["fault_duration_s"] for row in rows], ["1.0", "", "1.0"])
+        self.assertEqual([row["fault_duration_status"] for row in rows], ["measured", "bound", "measured"])
         self.assertEqual([row["fault_whole_duration"] for row in rows], ["True", "False", "True"])
         stats = self.stats(folder)
         self.assertEqual(stats["duration_replaced"], ["SYNTHETIC-000"])
         self.assertEqual(stats["duration_refused"], [])
+        self.assertEqual(stats["log_mismatch"], [["SYNTHETIC-001", "5" * 64, digest]])
         self.assertIn("**The fault duration of 1 records was replaced.**", summary)
-        self.assertIn("| GPS loss | 3 | 3 | 2 | 1 | 0 | 2 |", summary)
+        self.assertIn("| GPS loss | 3 | 3 | 2 | 0 | 1 | 2 |", summary)
+
+    # --- round 3 review -----------------------------------------------------------------------------
+    GPS_ON = {"t_sim_s": 59.98, "param": "SIM_GPS1_ENABLE", "value": 0.0, "phase": "on", "confirmed": True,
+              "confirmed_t_sim_s": 60.0}
+    CLEARED_AFTER_1_S = [(5.0, "SIM_GPS1_ENABLE", 1.0), (60.0, "SIM_GPS1_ENABLE", 0.0), (61.0, "SIM_GPS1_ENABLE", 1.0)]
+
+    def gps_loss_records(self, count, saved, **fields):
+        """Format 3 records with a GPS loss assigned for 1 s. `saved` is "measured" (1 s, from 60 s to 61 s,
+        whole) or "to_end" (what the earlier scorer saved: 20 s to the touchdown)."""
+        records = [synthetic_record(index, 0.1, 0.0, fault="gps_loss", **fields) for index in range(count)]
+        for record in records:
+            record["conditions"]["fault"]["duration_s"] = 1.0
+            record["fault_actions"] = [dict(self.GPS_ON)]
+            if saved == "measured":
+                record["fault_exposure"].update(on_s=60.0, off_s=61.0, complete=True, cleared="not_sent")
+                record["fault_exposure"]["duration"].update(seconds=1.0, assigned_s=1.0)
+            else:
+                record["fault_exposure"].update(on_s=60.0, off_s=None, complete=False, cleared="not_sent")
+                record["fault_exposure"]["duration"] = {"status": "until_flight_end", "basis": "vehicle_log", "seconds": 20.0,
+                                                        "at_least_s": None, "at_most_s": None, "assigned_s": 1.0}
+        return records
+
+    def digest_of(self, name, params):
+        return hashlib.sha256(write_log(self.tmp / name, params=params).read_bytes()).hexdigest()
+
+    def test_a_takeoff_only_timeline_with_a_matching_fault_log_is_plotted_as_an_open_window(self):
+        """Round 3 review, item 1: a timeline with only the takeoff, an assigned fault, saved actions and the
+        log that the record names stopped the whole plot with KeyError 'touchdown_s'. Such a run is plotted:
+        unattributed, and its logged fault time is a bound, because nothing places it in the flight."""
+        records = self.gps_loss_records(2, "measured", scripts=SCRIPTS, took=True)
+        digest = self.digest_of("open-log", self.CLEARED_AFTER_1_S)
+        for record in records:
+            record["vehicle_log"]["sha256"] = digest
+        records[1]["timeline_sim_s"] = {"airborne_s": 44.0}
+        folder = self.tmp / "open-window"
+        write_sweep(folder, records)
+        for record in records:
+            write_log(folder / record["run_id"], params=self.CLEARED_AFTER_1_S)
+        summary, rows = self.tables(folder)   # 33bfe5db: KeyError 'touchdown_s'
+        self.assertEqual([row["controller"] for row in rows],
+                         ["lua_took_control", "unattributed_mode_change_requester_not_shown"])
+        self.assertEqual([row["fault_duration_status"] for row in rows], ["measured", "bound"])
+        self.assertEqual([row["fault_duration_s"] for row in rows], ["1.0", ""])
+        self.assertEqual((rows[1]["fault_duration_at_least_s"], rows[1]["fault_duration_at_most_s"]), ("0.0", "1.0"))
+        self.assertEqual([row["fault_whole_duration"] for row in rows], ["True", "False"])
+        stats = self.stats(folder)
+        self.assertEqual((stats["takeovers"], stats["unattributed"]), (1, 1))
+        self.assertEqual(stats["duration_replaced"], ["SYNTHETIC-001"])
+        self.assertIn("| GPS loss | 2 | 2 | 1 | 0 | 1 | 1 |", summary)
+        # The command line writes the tables too (it exited 2 before any table).
+        out = self.tmp / "open-window-out"
+        done = subprocess.run([sys.executable, "-m", "lab.sweep_plot", str(folder), "--out", str(out)],
+                              cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((out / "runs.csv").is_file())
+
+    def test_a_format_3_record_without_its_actions_gets_the_duration_of_its_matching_log(self):
+        """Round 3 review, item 2: a record without `fault_actions` kept its saved 20 s although the log that
+        it names lay beside it and shows the fault cleared after 1 s. The log alone is scored then. A log
+        that does not show the switch-on proves nothing: the saved claim becomes unknown."""
+        records = self.gps_loss_records(3, "to_end")
+        logs = [self.CLEARED_AFTER_1_S,                                              # on at 60 s, cleared at 61 s
+                [(5.0, "SIM_GPS1_ENABLE", 1.0), (60.0, "SIM_GPS1_ENABLE", 0.0)],     # on at 60 s, no end in the log
+                [(5.0, "SIM_GPS1_ENABLE", 1.0)]]                                     # the log never shows it on
+        for index, (record, params) in enumerate(zip(records, logs)):
+            del record["fault_actions"]
+            record["vehicle_log"]["sha256"] = self.digest_of(f"no-actions-log-{index}", params)
+        folder = self.tmp / "no-actions"
+        write_sweep(folder, records)
+        for record, params in zip(records, logs):
+            write_log(folder / record["run_id"], params=params)
+        summary, rows = self.tables(folder)
+        self.assertEqual([row["fault_duration_status"] for row in rows], ["measured", "bound", "unknown"])
+        self.assertEqual([row["fault_duration_s"] for row in rows], ["1.0", "", ""])    # 33bfe5db: 20.0 three times
+        self.assertEqual((rows[1]["fault_duration_at_least_s"], rows[1]["fault_duration_at_most_s"]), ("0.0", "20.0"))
+        self.assertEqual([row["fault_whole_duration"] for row in rows], ["True", "False", "False"])
+        stats = self.stats(folder)
+        self.assertEqual(stats["duration_replaced"], ["SYNTHETIC-000", "SYNTHETIC-001"])
+        self.assertEqual(stats["duration_refused"], ["SYNTHETIC-002"])
+        self.assertNotIn("20.0", [row["fault_duration_s"] for row in rows])
+
+    def test_a_saved_measured_claim_needs_its_two_log_times_when_the_log_is_absent(self):
+        """Round 3 review, item 3: with no log in the run folder, a record that says "measured" with `on_s`
+        and `off_s` null was shown as measured and whole. A saved measured claim needs both times, in order,
+        with a difference that is the saved seconds. Otherwise: a bound from the request times, or unknown."""
+        records = self.gps_loss_records(4, "measured")
+        records[0]["fault_exposure"].update(on_s=None, off_s=None)      # no times at all, and requests to bound it
+        records[1]["fault_exposure"].update(on_s=None, off_s=None)      # no times at all, and no action list
+        del records[1]["fault_actions"]
+        records[2]["fault_exposure"].update(on_s=60.0, off_s=65.0)      # times that are not the saved 1 s
+        folder = self.tmp / "null-times"                                # records[3] is sound; no log in any run folder
+        write_sweep(folder, records)
+        summary, rows = self.tables(folder)
+        self.assertEqual([row["fault_duration_status"] for row in rows], ["bound", "unknown", "bound", "measured"])
+        self.assertEqual([row["fault_duration_s"] for row in rows], ["", "", "", "1.0"])   # 33bfe5db: 1.0 four times
+        self.assertEqual([row["fault_whole_duration"] for row in rows], ["False", "False", "False", "True"])
+        stats = self.stats(folder)
+        self.assertEqual(stats["duration_refused"], ["SYNTHETIC-000", "SYNTHETIC-001", "SYNTHETIC-002"])
+        self.assertEqual(stats["exposure"]["gps_loss"]["measured"], 1)
+        self.assertIn("**The fault duration of 3 records was refused.**", summary)
+
+    def test_a_log_with_another_hash_than_the_record_names_downgrades_the_claim_and_is_named_in_the_summary(self):
+        """Round 3 review, item 4: the plotter saw that the log in the run folder has another SHA-256 than the
+        record names and still showed the saved duration, with no word about it."""
+        records = self.gps_loss_records(3, "measured")
+        del records[1]["fault_actions"]
+        found = self.digest_of("other-log", self.CLEARED_AFTER_1_S)
+        records[2]["vehicle_log"]["sha256"] = found                   # this record names the log in its folder
+        folder = self.tmp / "other-hash"
+        write_sweep(folder, records)
+        for record in records:
+            write_log(folder / record["run_id"], params=self.CLEARED_AFTER_1_S)
+        summary, rows = self.tables(folder)
+        self.assertEqual([row["fault_duration_status"] for row in rows], ["bound", "unknown", "measured"])
+        self.assertEqual([row["fault_duration_s"] for row in rows], ["", "", "1.0"])       # 33bfe5db: 1.0 three times
+        self.assertEqual([row["fault_whole_duration"] for row in rows], ["False", "False", "True"])
+        stats = self.stats(folder)
+        self.assertEqual(stats["log_mismatch"], [["SYNTHETIC-000", "5" * 64, found], ["SYNTHETIC-001", "5" * 64, found]])
+        self.assertEqual((stats["duration_refused"], stats["duration_replaced"]), ([], []))
+        self.assertIn("**The vehicle log of 2 records is not the log that the record names.**", summary)
+        self.assertIn(f"- SHA-256 mismatch in SYNTHETIC-000: the record names `{'5' * 64}`, the log in the run folder has "
+                      f"`{found}`.", summary)
+        self.assertIn("- SHA-256 mismatch in SYNTHETIC-001:", summary)
+        self.assertNotIn("SHA-256 mismatch in SYNTHETIC-002", summary)
+        # No mismatch, no line: the first fixture sweep has no log at all.
+        self.assertNotIn("SHA-256 mismatch", self.tables(self.folder)[0])
 
     def test_aborts_that_also_logged_a_failsafe_are_counted_in_the_summary(self):
         """Round 1 review: abort ranks before failsafe, so the failsafe row can read 0 while abort runs

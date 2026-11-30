@@ -64,8 +64,9 @@ def text_event(text):
 
 def flight_end(obs):
     """The simulation time at which the flight of an observation ended: the touchdown, or the disarm
-    when no touchdown was seen. None while the vehicle still flies (or never flew)."""
-    return obs["touchdown_s"] if obs["touchdown_s"] is not None else obs["disarmed_s"]
+    when no touchdown was seen. None while the vehicle still flies (or never flew), and for a timeline
+    that holds neither key."""
+    return obs.get("touchdown_s") if obs.get("touchdown_s") is not None else obs.get("disarmed_s")
 
 
 def credit_end(timeline):
