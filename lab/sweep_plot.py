@@ -5,8 +5,11 @@ summary (a missing, duplicate, extra or mixed record stops it), and writes in <s
   touchdown-dispersion.png/.svg  touchdown points around the pad, with CEP circles
   failure-taxonomy.png/.svg      run counts for each outcome class, split by fault
   summary.md, runs.csv           the same numbers as a table (every run is listed)
-A fault counts as injected only when the record proves it (format 2). A run counts for the Lua
-controller only when its record shows that a script took control.
+A fault counts as injected only when the evidence proves it, and its duration is called measured only
+when the vehicle log holds the switch-on and the switch-off. A run counts for the Lua controller only
+when the vehicle log shows that a script requested a mode in flight (MODE reason SCRIPTING). Format 3
+records carry that evidence. For format 2 records the plotter reads the vehicle logs in the run
+folders (read-only) and applies the same rules; a run without that evidence is never a Lua run.
 See docs/sweep.md for the definitions. The statistics need no extra package; the two
 pictures need matplotlib (it is in requirements-m1.lock).
 """
@@ -17,8 +20,16 @@ import math
 import sys
 from pathlib import Path
 
+from . import sweep_flight, vehicle_log
 from .sweep import (CLASSES, FAULT_KINDS, PLAN_FORMAT, REGISTRY, RUN_FORMAT, SUMMARY_FORMAT, refuse_protected,
                     wilson)
+
+FORMATS = (1, 2, 3)
+ATTRIBUTIONS = ("lua", "unattributed", "baseline", "unknown")
+ATTRIBUTION_LABEL = {"lua": "Lua controller (a script requested the mode: vehicle log)",
+                     "unattributed": "unattributed (mode changed, requester not shown)",
+                     "baseline": "baseline (no script took control)",
+                     "unknown": "unknown (format 1: no takeover evidence)"}
 
 # Colour follows the injected fault, in this fixed order (validated for colour-vision deficiency;
 # the marker shape repeats the same information).
@@ -78,17 +89,19 @@ def load_sweep(folder, allow_partial=False):
     the sweep's plan (sweep-plan.json) and summary (sweep-summary.json): every run that the sweep
     reported must have its record, and no record may be outside the plan. The outcome counts are
     counted again from the records, and a summary that disagrees with them (in a count, or in the
-    seed, run ID and class of one run) is refused. Format 2 records must have the arm, script
-    hashes and plan digest of the plan. Seeds that the sweep
-    itself listed as not run make the output PARTIAL, and the output says so. A folder whose sweep
-    died before its summary is refused unless `allow_partial` is set.
+    seed, run ID and class of one run) is refused. Format 2 and 3 records need the plan and its
+    digest: they must have the arm, script hashes and plan digest of sweep-plan.json, and a folder
+    without that plan identity is refused (B6). Seeds that the sweep itself listed as not run make
+    the output PARTIAL, and the output says so. That list is checked like the records: every seed in
+    it must be a planned seed, once. A folder whose sweep died before its summary is refused unless
+    `allow_partial` is set.
     """
     folder = Path(folder)
     records = []
     for path in sorted(folder.glob("*/sweep-run.json")):
         record = json.loads(path.read_text())
-        if record.get("format") != RUN_FORMAT or record.get("format_version") not in (1, 2):
-            raise ValueError(f"{path}: not a {RUN_FORMAT} version 1 or 2 record")
+        if record.get("format") != RUN_FORMAT or record.get("format_version") not in FORMATS:
+            raise ValueError(f"{path}: not a {RUN_FORMAT} version 1, 2 or 3 record")
         if record["outcome"]["class"] not in CLASSES or record["conditions"]["fault"]["kind"] not in FAULT_KINDS:
             raise ValueError(f"{path}: unknown outcome class or fault kind")
         if record["run_id"] != path.parent.name:
@@ -118,11 +131,30 @@ def load_sweep(folder, allow_partial=False):
     for name, source in (("sweep-plan.json", plan), ("sweep-summary.json", summary)):
         if source is not None and {key: source["suite"][key] for key in ("name", "version", "sha256")} != suite:
             raise ValueError(f"mixed records: {name} is for another suite than the run records")
+    if version >= 2:
+        # B6: the plan is written before the first flight and names the seed-to-condition mapping.
+        # Without it nothing ties these records to one planned sweep, so the summary alone is not enough.
+        if plan is None:
+            raise ValueError(f"{folder} has format {version} records but no sweep-plan.json: the records have no "
+                             "plan identity to be checked against")
+        if not plan["suite"].get("plan_sha256"):
+            raise ValueError("sweep-plan.json has no plan digest (suite.plan_sha256): the records have no plan "
+                             "identity to be checked against")
     not_run = list(summary["not_run_seeds"]) if summary else []
     if plan is not None:
         planned = list(plan["selection"]["seeds"])
     else:
         planned = [run["seed"] for run in summary["runs"]] + not_run
+    repeated = sorted({seed for seed in planned if planned.count(seed) > 1})
+    if repeated:
+        raise ValueError(f"seeds {repeated} are planned or listed more than once: one sweep flies each seed once")
+    # B6: the not-run list gets the same checks as the records: only planned seeds, each one once.
+    repeated = sorted({seed for seed in not_run if not_run.count(seed) > 1})
+    if repeated:
+        raise ValueError(f"seeds {repeated} are listed as not run more than once")
+    unplanned = sorted(set(not_run) - set(planned))
+    if unplanned:
+        raise ValueError(f"seeds {unplanned} are listed as not run, but the plan of this sweep never held them")
     if summary is not None:
         missing = sorted(run["run_id"] for run in summary["runs"] if run["seed"] not in seeds)
         if missing:
@@ -138,8 +170,10 @@ def load_sweep(folder, allow_partial=False):
                                               "use --partial to plot what exists, labelled as partial"))
     if summary is not None:
         _reconcile(records, summary, not_run)
-    if plan is not None and version == 2:
+    if version >= 2:
         _match_plan(records, plan)
+    for record in records:
+        _apply_rules(folder, record)
     in_suite = plan["suite"].get("seeds_in_suite") if plan else None
     registered = _registered_seed_count(suite)
     context = {"planned": len(planned), "missing": len(planned) - len(records),
@@ -186,17 +220,60 @@ def _reconcile(records, summary, not_run):
 
 
 def _match_plan(records, plan):
-    """Raise ValueError unless every format 2 record has the arm, the script hashes and the plan digest
-    that the plan of the sweep wrote before the first flight."""
+    """Raise ValueError unless every format 2 or 3 record has the arm, the script hashes and the plan
+    digest that the plan of the sweep wrote before the first flight. A record without a plan digest
+    has no plan identity: two absent digests never count as equal."""
     for record in records:
         have = {"arm": record["arm"], "scripts_supplied": record["controller"]["scripts_supplied"],
                 "plan_sha256": record["suite"].get("plan_sha256")}
+        if not have["plan_sha256"]:
+            raise ValueError(f"record {record['run_id']} has no plan digest (suite.plan_sha256): it cannot be "
+                             "matched to the plan of this sweep")
         want = {"arm": plan["arm"], "scripts_supplied": plan["scripts_supplied"],
                 "plan_sha256": plan["suite"].get("plan_sha256")}
         differ = sorted(key for key in want if want[key] != have[key])
         if differ:
             raise ValueError(f"record {record['run_id']} does not belong to the plan of this sweep: "
                              f"{differ} differ from sweep-plan.json")
+
+
+def _apply_rules(folder, record):
+    """Add `shown` to one record: who flew it and what its fault evidence proves, under the current
+    rules (sweep_flight.attribution and sweep_flight.exposure). Nothing on disk is changed.
+
+    Format 3 records carry both, made from the vehicle log when the run ended. Format 2 records were
+    written under the earlier rules (GUIDED seen in telemetry earned Lua credit, and delayed replies
+    gave a fault duration). For them the vehicle log in the run folder is read now and the same
+    rules are applied. Without a readable log a format 2 run is never a Lua run and its fault duration
+    is a bound at most. Format 1 records hold no takeover and no injection evidence at all.
+    """
+    version, controller = record["format_version"], record["controller"]
+    if version == 1:
+        record["shown"] = {"kind": "baseline" if controller["kind"] == "baseline" else "unknown", "exposure": None,
+                           "source": "format 1 record", "detail": "format 1 records hold no takeover evidence"}
+    elif version == 3:
+        record["shown"] = {"kind": controller["kind"], "exposure": record["fault_exposure"], "source": "record",
+                           "detail": (controller.get("takeover") or {}).get("detail", "")}
+    else:
+        scripts, fault = bool(controller["scripts_supplied"]), record["conditions"]["fault"]
+        timeline, actions = record.get("timeline_sim_s"), record.get("fault_actions")
+        need_log = (scripts or fault["kind"] != "none") and timeline is not None
+        log = vehicle_log.evidence(folder / record["run_id"]) if need_log else {"modes": None, "params": None}
+        if timeline is None:  # a record without its timeline cannot be checked against a log
+            took = {"kind": "unattributed" if controller["kind"] == "lua" else "baseline",
+                    "detail": "the record has no timeline, so no vehicle log evidence applies"}
+        else:
+            guided = (controller.get("takeover") or {}).get("t_sim_s")
+            took = sweep_flight.attribution(scripts, timeline, guided, log["modes"])
+        if actions is None or timeline is None:
+            exposure = dict(record["fault_exposure"], complete=fault["kind"] == "none", evidence="replies",
+                            duration={"status": "none" if fault["kind"] == "none" else "unknown", "seconds": None,
+                                      "at_least_s": None, "at_most_s": None, "assigned_s": fault.get("duration_s")})
+        else:
+            exposure = sweep_flight.exposure(fault, actions, sweep_flight.flight_end(timeline), log["params"])
+        record["shown"] = {"kind": took["kind"], "exposure": exposure, "detail": took["detail"],
+                           "source": "vehicle log read at plot time (format 2 record)" if log["modes"] is not None
+                           else "format 2 record, no vehicle log"}
 
 
 def _evidence(folder, records):
@@ -219,12 +296,12 @@ def load_runs(folder, allow_partial=False):
 
 
 def fault_shown(record):
-    """The fault column of one run. Format 2: the assigned fault only when the record proves that it
-    was switched on; otherwise "unconfirmed". Format 1 has no such proof: the assigned fault."""
+    """The fault column of one run. Format 2 and 3: the assigned fault only when the evidence proves
+    that it was switched on; otherwise "unconfirmed". Format 1 has no such proof: the assigned fault."""
     kind = record["conditions"]["fault"]["kind"]
     if record["format_version"] == 1 or kind == "none":
         return kind
-    return kind if record["fault_exposure"]["injected"] == "confirmed" else "unconfirmed"
+    return kind if record["shown"]["exposure"]["injected"] == "confirmed" else "unconfirmed"
 
 
 def percentile(values, q):
@@ -253,16 +330,34 @@ def statistics(records, context=None):
     flown = len(records) - totals["infrastructure"]
     interval = wilson(totals["landed_on_pad"], flown)
     version = records[0]["format_version"]
-    exposure = {kind: {"assigned": 0, "confirmed": 0, "complete": 0} for kind in FAULT_KINDS if kind != "none"}
+    exposure = {kind: {"assigned": 0, "confirmed": 0, "measured": 0, "until_flight_end": 0, "bound": 0, "complete": 0}
+                for kind in FAULT_KINDS if kind != "none"}
     for r in records:
         kind = r["conditions"]["fault"]["kind"]
         if kind != "none":
             exposure[kind]["assigned"] += 1
-            if version == 2:
-                exposure[kind]["confirmed"] += r["fault_exposure"]["injected"] == "confirmed"
-                exposure[kind]["complete"] += bool(r["fault_exposure"]["complete"])
+            if version >= 2:
+                shown = r["shown"]["exposure"]
+                exposure[kind]["confirmed"] += shown["injected"] == "confirmed"
+                exposure[kind]["complete"] += bool(shown["complete"])
+                if shown["duration"]["status"] in ("measured", "until_flight_end", "bound"):
+                    exposure[kind][shown["duration"]["status"]] += 1
     supplied = records[0]["controller"].get("files" if version == 1 else "scripts_supplied")
+    # Who flew (B5): counted under the current rule for every record format, with the outcome of each group.
+    attribution = {}
+    for name in ATTRIBUTIONS:
+        group = [r for r in records if r["shown"]["kind"] == name]
+        errors = [math.hypot(r["touchdown"]["east_err_m"], r["touchdown"]["north_err_m"]) for r in group if r["touchdown"]]
+        attribution[name] = {"runs": len(group), "touchdowns": len(errors),
+                             "classes": {cls: sum(1 for r in group if r["outcome"]["class"] == cls) for cls in CLASSES},
+                             "cep50_m": percentile(errors, 50), "cep95_m": percentile(errors, 95)}
     return {"runs": len(records), "flown": flown, "touchdowns": len(points), "points": points,
+            "attribution": attribution,
+            "attribution_sources": sorted({r["shown"]["source"] for r in records}),
+            # A format 2 class was decided under the earlier rule. A run that the vehicle log now gives to
+            # the Lua controller may carry the baseline-only class "left AUTO = failsafe".
+            "stale_classes": sorted(r["run_id"] for r in records if version == 2 and r["shown"]["kind"] == "lua"
+                                    and r["controller"]["kind"] != "lua" and r["outcome"]["class"] == "failsafe"),
             "counts": counts, "totals": totals,
             "on_pad_rate": None if not flown else totals["landed_on_pad"] / flown,
             "on_pad_wilson95": interval,
@@ -272,10 +367,10 @@ def statistics(records, context=None):
             "mean_north_m": sum(n for _, n, _ in points) / len(points) if points else None,
             "pad_radius_m": records[0]["pad"]["radius_m"],
             "format_version": version, "scripts_supplied": bool(supplied),
-            # Only format 2 records can show a takeover. A format 1 "lua" record says only that scripts were loaded.
-            "takeovers": sum(1 for r in records if version == 2 and r["controller"]["kind"] == "lua"),
+            # A format 1 "lua" record says only that scripts were loaded: its takeover is unknown.
+            "takeovers": attribution["lua"]["runs"], "unattributed": attribution["unattributed"]["runs"],
             "exposure": exposure,
-            "fault_basis": "fault confirmed injected" if version == 2 else "assigned fault (format 1: not confirmed)",
+            "fault_basis": "fault confirmed injected" if version >= 2 else "assigned fault (format 1: not confirmed)",
             "suite": f"{records[0]['suite']['name']} v{records[0]['suite']['version']}",
             "suite_sha256": records[0]["suite"]["sha256"],
             "planned": context["planned"], "missing": context["missing"],
@@ -285,16 +380,23 @@ def statistics(records, context=None):
 
 
 def controller_label(stats):
-    """Who flew. "Lua controller" needs takeover evidence in every run; scripts alone are not a controller."""
+    """Who flew. "Lua controller" needs the vehicle log evidence in every run; scripts alone, or a mode
+    alone, are not a controller."""
     if not stats["scripts_supplied"]:
         return "Baseline: ArduPilot AUTO LAND (not the owner's controller)"
-    if stats["takeovers"] == 0:
+    if stats["format_version"] == 1:
+        return ("Lua scripts supplied; takeover unknown (format 1 records hold no takeover evidence; "
+                "not a controller result)")
+    took, unattributed, runs = stats["takeovers"], stats["unattributed"], stats["runs"]
+    if took == 0 and unattributed == 0:
         return ("Baseline: ArduPilot AUTO mission with Lua scripts supplied; no script took control "
                 "(not a controller result)")
-    if stats["takeovers"] == stats["runs"]:
-        return "Lua controller (a supplied script took control in every run)"
-    return (f"MIXED: a Lua script took control in {stats['takeovers']} of {stats['runs']} runs; "
-            "the other runs flew the ArduPilot baseline")
+    if took == runs:
+        return ("Lua controller (a supplied script took control in every run: MODE reason SCRIPTING "
+                "in the vehicle log)")
+    return (f"MIXED: a Lua script took control in {took} of {runs} runs (MODE reason SCRIPTING in the vehicle log); "
+            f"{unattributed} unattributed (the mode changed, the requester is not shown); "
+            f"{runs - took - unattributed} flew the ArduPilot baseline")
 
 
 def headline(stats):
@@ -310,11 +412,13 @@ def headline(stats):
 
 
 def csv_controller(record):
-    controller = record["controller"]
+    controller, kind = record["controller"], record["shown"]["kind"]
     if record["format_version"] == 1:
         return "baseline" if controller["kind"] == "baseline" else "lua_scripts_supplied_no_takeover_evidence"
-    if controller["kind"] == "lua":
+    if kind == "lua":
         return "lua_took_control"
+    if kind == "unattributed":
+        return "unattributed_mode_change_requester_not_shown"
     return "baseline_lua_scripts_supplied" if controller["scripts_supplied"] else "baseline"
 
 
@@ -347,15 +451,38 @@ def write_tables(records, stats, out):
     for cls in CLASSES:
         lines.append(f"| {CLASS_LABEL[cls]} | {stats['totals'][cls]} | "
                      + " | ".join(str(stats["counts"][cls][k]) for k in FAULT_COLUMNS) + " |")
-    if stats["format_version"] == 2:
-        lines += ["", "A run is in a fault column only when its record proves that the fault was switched on: every "
-                  "switch-on request got its own reply. Other runs with an assigned fault are in the last column.",
+    if stats["scripts_supplied"]:
+        lines += ["", "## Controller attribution", "",
+                  "A run is credited to a supplied script only when the vehicle's own log holds a MODE record with reason "
+                  "SCRIPTING (32) that was in force in flight: the autopilot itself names the script as the requester. "
+                  "A mode seen in telemetry is not enough. Evidence source: " + "; ".join(stats["attribution_sources"]) + ".",
+                  "", "| Attribution | Runs | Landed on pad | Landed off pad | Other classes | Touchdowns | CEP50 (m) | CEP95 (m) |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for name in ATTRIBUTIONS:
+            row = stats["attribution"][name]
+            if row["runs"]:
+                on, off = row["classes"]["landed_on_pad"], row["classes"]["landed_off_pad"]
+                lines.append(f"| {ATTRIBUTION_LABEL[name]} | {row['runs']} | {on} | {off} | {row['runs'] - on - off} | "
+                             f"{row['touchdowns']} | {fmt(row['cep50_m'])} | {fmt(row['cep95_m'])} |")
+        if stats["stale_classes"]:
+            lines += ["", f"**Check these {len(stats['stale_classes'])} runs by hand.** Their format 2 records class them "
+                      "as a failsafe under the baseline rule (the mode left AUTO), but the vehicle log shows that a "
+                      "script requested the mode: " + ", ".join(stats["stale_classes"]) + "."]
+    if stats["format_version"] >= 2:
+        lines += ["", "A run is in a fault column only when the evidence proves that the fault was switched on: every "
+                  "switch-on request is in the vehicle log or got its own reply. Other runs with an assigned fault are "
+                  "in the last column.",
                   "", "## Fault exposure", "",
-                  "| Fault | Runs assigned | Confirmed injected | Whole duration confirmed (on and off) |", "|---|---|---|---|"]
+                  "| Fault | Runs assigned | Confirmed injected | Duration measured (on and off in the vehicle log) | "
+                  "Flight ended during the fault | Duration only bounded | "
+                  f"Measured and within {sweep_flight.DURATION_TOLERANCE_S} s of the assigned duration |",
+                  "|---|---|---|---|---|---|---|"]
         for kind, row in stats["exposure"].items():
-            lines.append(f"| {FAULT_STYLE[kind][2]} | {row['assigned']} | {row['confirmed']} | {row['complete']} |")
-        lines += ["", "Compare faults only over runs with a confirmed injection. A run whose whole duration is not "
-                  "confirmed met a shorter fault, for example because it landed first."]
+            lines.append(f"| {FAULT_STYLE[kind][2]} | {row['assigned']} | {row['confirmed']} | {row['measured']} | "
+                         f"{row['until_flight_end']} | {row['bound']} | {row['complete']} |")
+        lines += ["", "Compare faults only over runs with a confirmed injection. A duration is measured only from the "
+                  "switch-on and the switch-off in the vehicle log. A run with a missing switch-off, or with replies "
+                  "only, has a bound (`runs.csv`: at least, at most), never a measured duration."]
     else:
         lines += ["", "These are format 1 records. The columns show the fault that each seed assigned. Format 1 cannot "
                   "prove that each switch-on request got its own reply, so the columns do not claim an injection."]
@@ -367,16 +494,25 @@ def write_tables(records, stats, out):
                          "wind_speed_mps", "wind_direction_deg",
                          "wind_turbulence_mps", "east_err_m", "north_err_m", "radial_err_m",
                          "touchdown_speed_mps", "detail", "controller", "suite", "suite_sha256", "evidence",
-                         "synthetic"])
+                         "synthetic", "fault_duration_status", "fault_duration_s", "fault_duration_at_least_s",
+                         "fault_duration_at_most_s", "fault_duration_assigned_s", "fault_evidence",
+                         "controller_evidence"])
+        old = "not_recorded_format_1"
         for r in records:
             t, wind = r["touchdown"] or {}, r["conditions"]["wind"]
-            exposure = r.get("fault_exposure") or {"injected": "not_recorded_format_1", "complete": "not_recorded_format_1"}
+            exposure = r["shown"]["exposure"] or {"injected": old, "complete": old, "evidence": old, "duration": {
+                "status": old, "seconds": None, "at_least_s": None, "at_most_s": None, "assigned_s": None}}
+            duration = exposure["duration"]
             writer.writerow([r["run_id"], r["seed"], r["outcome"]["class"], r["conditions"]["fault"]["kind"],
                              exposure["injected"], exposure["complete"],
                              wind["speed_mps"], wind["direction_deg"], wind["turbulence_mps"],
                              t.get("east_err_m", ""), t.get("north_err_m", ""), t.get("radial_err_m", ""),
                              t.get("speed_mps", ""), r["outcome"]["detail"], csv_controller(r), stats["suite"],
-                             stats["suite_sha256"], stats["evidence"], "yes" if r.get("synthetic") else "no"])
+                             stats["suite_sha256"], stats["evidence"], "yes" if r.get("synthetic") else "no",
+                             duration["status"]]
+                            + ["" if duration[key] is None else duration[key]
+                               for key in ("seconds", "at_least_s", "at_most_s", "assigned_s")]
+                            + [exposure["evidence"], f"{r['shown']['source']}: {r['shown']['detail']}"])
 
 
 def _style(ax):

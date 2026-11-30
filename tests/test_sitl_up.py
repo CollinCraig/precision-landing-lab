@@ -333,6 +333,49 @@ class SitlUpTests(unittest.TestCase):
                             SITL_ENDPOINT_RESERVED=reservation.child_env()["SITL_ENDPOINT_RESERVED"])
         self.assertEqual(r.returncode, 0, r.stderr)  # the launcher that the holder started
 
+    def test_the_instance_stays_taken_until_the_simulator_of_the_holder_is_gone(self):
+        """B2, round 3: a sweep reserves instance 0 and starts its launcher. The teardown cannot be
+        confirmed, the sweep ends and releases its locks, and the simulator is still alive. No reader and
+        no launcher on another port may take instance 0 until that process is gone."""
+        with self.reader_environment():
+            first = lab_endpoint.Reservation(14724)
+            self.addCleanup(first.release)
+            token = first.child_env()["SITL_ENDPOINT_RESERVED"]
+        simulator = self.start_held("--port", "14724", SITL_LOCK_FILE=None, SITL_ENDPOINT_LOCK_FILE=None,
+                                    SITL_ENDPOINT_RESERVED=token)
+        first.release()  # the batch of the first sweep is over; its simulator still runs
+        with self.reader_environment():
+            with self.assertRaisesRegex(RunFailure, "SITL instance 0.*still alive on this network"):
+                lab_endpoint.Reservation(14725)
+            lab_endpoint.Reservation(14726, instance=1).release()  # another instance number is free
+        self.record_fake()  # the held process keeps running its loop; new starts use this fake
+        work = ["--workdir", str(Path(self.tmp.name) / "work-2")]
+        r = self.run_script("--port", "14725", *work, SITL_LOCK_FILE=None, SITL_ENDPOINT_LOCK_FILE=None)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("SITL of instance 0 from an earlier start is still alive", r.stderr)
+        self.assertFalse(self.rec.exists(), "no second simulator started")
+        self.assertFalse((Path(self.tmp.name) / "work-2").exists())
+        self.release.write_text("go")  # the first simulator ends: the kernel frees its lock
+        simulator.wait(10)
+        with self.reader_environment():
+            second = lab_endpoint.Reservation(14725)
+            self.addCleanup(second.release)
+        r = self.run_script("--port", "14725", *work, SITL_LOCK_FILE=None, SITL_ENDPOINT_LOCK_FILE=None,
+                            SITL_ENDPOINT_RESERVED=second.child_env()["SITL_ENDPOINT_RESERVED"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.rec.exists(), "the launcher of the second sweep starts")
+
+    def test_a_hand_start_holds_the_live_lock_too(self):
+        """B2: every launcher holds the live lock, also one that nobody reserved for."""
+        self.start_held("--port", "14727", SITL_LOCK_FILE=None, SITL_ENDPOINT_LOCK_FILE=None)
+        with self.reader_environment():
+            live = lab_endpoint.instance_live_lock_path(0)
+            self.assertEqual(live.name, f"sitl-instance-{lab_endpoint.network_id()}-0.live.lock")
+            self.assertTrue(live.is_file())
+            with self.assertRaisesRegex(RunFailure, "SITL instance 0 already runs"):  # the instance lock comes first
+                lab_endpoint.Reservation(14728)
+        self.assertIn("sitl-instance-${NETWORK:-0}-$INSTANCE.live.lock", SCRIPT.read_text())
+
     def test_no_lock_file_goes_into_the_owners_folder(self):
         """S5, round 2: the lock folder itself can point into the owner's folder (a temporary stand-in). The
         locks of the port, of the instance and of the --udp-out port are refused like the caller's own."""

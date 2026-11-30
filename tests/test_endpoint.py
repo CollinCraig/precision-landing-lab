@@ -89,6 +89,24 @@ class ReservationTests(unittest.TestCase):
         self.assertRegex(endpoint.network_id(), r"^\d+$")
         endpoint.Reservation(private_port()).release()  # free again after the release
 
+    def test_a_simulator_that_outlived_its_reader_keeps_the_instance(self):
+        """B2, round 3: the earlier reader has gone (its instance lock is free), but the simulator that it
+        started still holds the live lock of the instance. A new reader on any port stays out until that
+        process is gone. Each instance number has its own live lock."""
+        endpoint.Reservation(self.port).release()
+        live = endpoint.instance_live_lock_path(0)
+        self.assertEqual(live.name, f"sitl-instance-{endpoint.network_id()}-0.live.lock")
+        leftover = self.hold(live)
+        for port in (self.port, private_port()):
+            with self.assertRaisesRegex(RunFailure, "SITL instance 0 .* is still alive on this network"):
+                endpoint.Reservation(port)
+        endpoint.Reservation(private_port(), instance=1).release()
+        leftover.terminate()
+        leftover.wait()
+        with endpoint.Reservation(private_port()):
+            pass  # the refused attempts left nothing held, and the instance is free again
+        self.assertIn("sitl-instance-${NETWORK:-0}-$INSTANCE.live.lock", (ROOT / "scripts" / "sitl-up").read_text())
+
     def test_a_readers_own_lock_file_never_replaces_the_lock_of_the_port(self):
         """B1, round 2: SITL_LOCK_FILE is an extra lock. A launcher that holds the lock of the port is
         still seen by a reader that has its own lock file, and the other way round."""

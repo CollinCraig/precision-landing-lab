@@ -113,6 +113,8 @@ fi
 # whatever the SERIAL0 port is. UDP ports are per network namespace, so the lock names the namespace.
 NETWORK="$(readlink /proc/self/ns/net 2>/dev/null | tr -cd '0-9')"
 INSTANCE_LOCK="$LOCK_DIR/sitl-instance-${NETWORK:-0}-$INSTANCE.lock"
+# This launcher and its SITL hold the "live" lock themselves, whoever started them (see below).
+INSTANCE_LIVE_LOCK="$LOCK_DIR/sitl-instance-${NETWORK:-0}-$INSTANCE.live.lock"
 OUT_LOCK=""
 OUT_ENDPOINT_LOCK=""
 if [ -n "$OUT_PORT" ]; then
@@ -138,6 +140,7 @@ ENDPOINT_LOCK="$(abspath "$ENDPOINT_LOCK")"
 PORT_LOCK="$(abspath "$PORT_LOCK")"
 PORT_ENDPOINT_LOCK="$(abspath "$PORT_ENDPOINT_LOCK")"
 INSTANCE_LOCK="$(abspath "$INSTANCE_LOCK")"
+INSTANCE_LIVE_LOCK="$(abspath "$INSTANCE_LIVE_LOCK")"
 
 # The owner's folder (lua/landing) is never a write destination, also not through a link.
 PROTECTED=("$REPO/lua/landing")
@@ -154,7 +157,7 @@ refuse_protected "$WORKDIR" "the work directory"
 refuse_protected "$LOCK_FILE" "the lock file"
 refuse_protected "$ENDPOINT_LOCK" "the port reservation lock file"
 # The same for every other lock file that a start opens (they are in the lock folder).
-for lock in "$PORT_LOCK" "$PORT_ENDPOINT_LOCK" "$INSTANCE_LOCK" "$OUT_LOCK" "$OUT_ENDPOINT_LOCK"; do
+for lock in "$PORT_LOCK" "$PORT_ENDPOINT_LOCK" "$INSTANCE_LOCK" "$INSTANCE_LIVE_LOCK" "$OUT_LOCK" "$OUT_ENDPOINT_LOCK"; do
   [ -z "$lock" ] || refuse_protected "$lock" "the lock file"
 done
 [ -z "$LUA_DIR" ] || LUA_DIR="$(abspath "$LUA_DIR")"
@@ -254,6 +257,12 @@ if ! flock -n 3; then
     || die "SITL instance $INSTANCE already runs on this network (lock: $INSTANCE_LOCK). It has RC input on UDP $((5501 + 10 * INSTANCE)). Use --instance with a free number"
   exec 3>&-
 fi
+# The launcher of a holder cannot hold the instance lock (the holder has it), and the holder lets go
+# at the end of its batch, also after a teardown that it could not confirm. So every launcher holds
+# this second lock itself (fd 8, kept until SITL exits): the instance stays taken for as long as
+# this SITL process is alive, whatever its starter does. A reader checks it before it reserves.
+exec 8>>"$INSTANCE_LIVE_LOCK"
+flock -n 8 || die "a SITL of instance $INSTANCE from an earlier start is still alive on this network (lock: $INSTANCE_LIVE_LOCK). Stop that arducopter process first, or use --instance with a free number"
 # SERIAL1 sends to a second port. Hold that port like a SERIAL0 port (fd 7, kept until SITL exits).
 if [ -n "$OUT_PORT" ]; then
   exec 7>>"$OUT_LOCK"
