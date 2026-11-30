@@ -598,7 +598,11 @@ class StatisticsTests(unittest.TestCase):
         out = self.tmp / "open-window-out"
         done = subprocess.run([sys.executable, "-m", "lab.sweep_plot", str(folder), "--out", str(out)],
                               cwd=ROOT, capture_output=True, text=True)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        if HAS_MATPLOTLIB:
+            self.assertEqual(done.returncode, 0, done.stderr)
+        else:   # without matplotlib the tables are written and the command says the pictures are missing
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertIn("wrote the tables, but not the pictures", done.stderr)
         self.assertTrue((out / "runs.csv").is_file())
 
     def test_a_format_3_record_without_its_actions_gets_the_duration_of_its_matching_log(self):
