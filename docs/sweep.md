@@ -2,7 +2,7 @@
 
 One command flies 100 seeded runs in SITL, each with its own wind and, in most runs, one simulated sensor fault. A second command turns the results into a touchdown dispersion plot, a failure taxonomy and a table. The point is to measure a landing controller at scale. Numbered steps follow ASD-STE100 (D-047); the rest is plain English.
 
-**What it measures today.** Collin has not written his landing controller yet. Until he has, the sweep flies the **baseline**: ArduPilot's own AUTO mission (takeoff to 10 m, hold 3 s, LAND at the pad). Every record, table and plot title says "baseline" and "not the owner's controller". The platform holds no landing logic of its own: `lab/sweep_flight.py` uploads that mission, arms, switches faults on and off, and observes.
+**What it measures.** Without `--lua`, the sweep flies the **baseline**: ArduPilot's own AUTO mission (takeoff to 10 m, hold 3 s, LAND at the pad). Every record, table and plot title says "baseline" and "not the owner's controller". The platform holds no landing logic of its own: `lab/sweep_flight.py` uploads that mission, arms, switches faults on and off, and observes.
 
 **What it is not.** The suite `dev-sweep-v1` is a platform development suite. It is not the evaluation seed set and not a held-out set; Collin designs those (M4, plan v2 section 7). On WSL every run is an equipment check, never M1 evidence (D-046).
 
