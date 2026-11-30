@@ -252,8 +252,13 @@ def _apply_rules(folder, record):
         record["shown"] = {"kind": "baseline" if controller["kind"] == "baseline" else "unknown", "exposure": None,
                            "source": "format 1 record", "detail": "format 1 records hold no takeover evidence"}
     elif version == 3:
-        record["shown"] = {"kind": controller["kind"], "exposure": record["fault_exposure"], "source": "record",
-                           "detail": (controller.get("takeover") or {}).get("detail", "")}
+        kind, detail, source = controller["kind"], (controller.get("takeover") or {}).get("detail", ""), "record"
+        refused = _lua_label_refused(record) if kind == "lua" else None
+        if refused:
+            kind, detail, source = "unattributed", f"Lua label of the record refused: {refused}", "record, Lua label refused"
+        exposure, weak = _fault_claim(record)
+        record["shown"] = {"kind": kind, "exposure": exposure, "source": source, "detail": detail,
+                           "lua_refused": bool(refused), "duration_refused": weak}
     else:
         scripts, fault = bool(controller["scripts_supplied"]), record["conditions"]["fault"]
         timeline, actions = record.get("timeline_sim_s"), record.get("fault_actions")
@@ -274,6 +279,56 @@ def _apply_rules(folder, record):
         record["shown"] = {"kind": took["kind"], "exposure": exposure, "detail": took["detail"],
                            "source": "vehicle log read at plot time (format 2 record)" if log["modes"] is not None
                            else "format 2 record, no vehicle log"}
+    record["shown"].setdefault("lua_refused", False)
+    record["shown"].setdefault("duration_refused", False)
+
+
+def _lua_label_refused(record):
+    """Why a format 3 record may not carry its Lua label, or None when its own evidence supports it (B5).
+
+    The record must hold the evidence that the label rests on: the takeover evidence with reason
+    SCRIPTING, the identity of the vehicle log, the MODE records of that log and the timeline. The
+    current rule (sweep_flight.attribution) is applied to those MODE records again, so a request
+    after the disarm or after the touchdown supports nothing. The log file itself is not opened."""
+    controller, log = record["controller"], record.get("vehicle_log") or {}
+    takeover, timeline = controller.get("takeover") or {}, record.get("timeline_sim_s")
+    if not controller.get("scripts_supplied"):
+        return "the record lists no supplied script"
+    if (takeover.get("evidence") or {}).get("reason") != sweep_flight.SCRIPTING:
+        return "the record holds no takeover evidence (controller.takeover.evidence with reason SCRIPTING)"
+    if not log.get("sha256") or log.get("modes") is None:
+        return "the record names no vehicle log with its MODE records (vehicle_log.sha256, vehicle_log.modes)"
+    if timeline is None:
+        return "the record has no timeline, so its MODE records cannot be placed in the flight"
+    try:
+        took = sweep_flight.attribution(True, timeline, takeover.get("guided_seen_s"), log["modes"])
+    except (KeyError, TypeError, ValueError) as exc:
+        return f"the evidence in the record cannot be read ({type(exc).__name__}: {exc})"
+    if took["kind"] != "lua":
+        return ("the MODE records in the record hold no request with reason SCRIPTING that was in force while "
+                "armed and airborne, before the touchdown and the disarm")
+    return None
+
+
+def _fault_claim(record):
+    """The fault exposure of a format 3 record that the plotter may show, and whether a claim was refused (B3).
+
+    A measured duration, a duration to the end of the flight and `complete` need the vehicle log. A
+    record that makes such a claim without naming its vehicle log, or from replies, gets the result of
+    the current rule with no log instead: a bound from its request times, or unknown."""
+    exposure, fault = record["fault_exposure"], record["conditions"]["fault"]
+    duration = exposure.get("duration") or {}
+    if fault["kind"] == "none" or not (duration.get("status") in ("measured", "until_flight_end") or exposure.get("complete")):
+        return exposure, False
+    by_log = duration["basis"] == "vehicle_log" if "basis" in duration else exposure.get("evidence") == "vehicle_log"
+    if by_log and (record.get("vehicle_log") or {}).get("sha256"):
+        return exposure, False
+    actions, timeline = record.get("fault_actions"), record.get("timeline_sim_s")
+    if actions is None or timeline is None:
+        return dict(exposure, complete=False, evidence="replies", on_s=None, off_s=None,
+                    duration={"status": "unknown", "basis": None, "seconds": None, "at_least_s": None,
+                              "at_most_s": None, "assigned_s": fault.get("duration_s")}), True
+    return sweep_flight.exposure(fault, actions, sweep_flight.flight_end(timeline), None), True
 
 
 def _evidence(folder, records):
@@ -351,7 +406,16 @@ def statistics(records, context=None):
         attribution[name] = {"runs": len(group), "touchdowns": len(errors),
                              "classes": {cls: sum(1 for r in group if r["outcome"]["class"] == cls) for cls in CLASSES},
                              "cep50_m": percentile(errors, 50), "cep95_m": percentile(errors, 95)}
+    # The class is the first rule that matches, and abort ranks before failsafe. An abort run that also
+    # logged a failsafe message is therefore not in the failsafe row: count that overlap on its own.
+    aborts = [r for r in records if r["outcome"]["class"] == "abort"]
+    texts = [(r["outcome"].get("observed") or {}).get("failsafe") for r in aborts]
+    texts = [text for text in texts if text and sweep_flight.text_event(text) == "failsafe"]
+    ekf = sum(1 for text in texts if text.lower().startswith("ekf"))
     return {"runs": len(records), "flown": flown, "touchdowns": len(points), "points": points,
+            "abort_overlap": {"aborts": len(aborts), "ekf_failsafe": ekf, "other_failsafe": len(texts) - ekf},
+            "lua_refused": sorted(r["run_id"] for r in records if r["shown"]["lua_refused"]),
+            "duration_refused": sorted(r["run_id"] for r in records if r["shown"]["duration_refused"]),
             "attribution": attribution,
             "attribution_sources": sorted({r["shown"]["source"] for r in records}),
             # A format 2 class was decided under the earlier rule. A run that the vehicle log now gives to
@@ -451,10 +515,18 @@ def write_tables(records, stats, out):
     for cls in CLASSES:
         lines.append(f"| {CLASS_LABEL[cls]} | {stats['totals'][cls]} | "
                      + " | ".join(str(stats["counts"][cls][k]) for k in FAULT_COLUMNS) + " |")
+    overlap = stats["abort_overlap"]
+    also = [f"{overlap[key]} of {overlap['aborts']} aborts also logged {name} failsafe message"
+            for key, name in (("ekf_failsafe", "an EKF"), ("other_failsafe", "another")) if overlap[key]]
+    if also:
+        lines += ["", "; ".join(also) + ". Each run has one class, the first rule that matches, and abort ranks before "
+                  "failsafe. So the failsafe row does not count these runs, and it is not the number of runs "
+                  "with a failsafe message. `outcome.observed` in each record keeps both observations."]
     if stats["scripts_supplied"]:
         lines += ["", "## Controller attribution", "",
                   "A run is credited to a supplied script only when the vehicle's own log holds a MODE record with reason "
-                  "SCRIPTING (32) that was in force in flight: the autopilot itself names the script as the requester. "
+                  "SCRIPTING (32) that was in force while armed and airborne, before the touchdown and the disarm: the "
+                  "autopilot itself names the script as the requester. "
                   "A mode seen in telemetry is not enough. Evidence source: " + "; ".join(stats["attribution_sources"]) + ".",
                   "", "| Attribution | Runs | Landed on pad | Landed off pad | Other classes | Touchdowns | CEP50 (m) | CEP95 (m) |",
                   "|---|---|---|---|---|---|---|---|"]
@@ -464,6 +536,10 @@ def write_tables(records, stats, out):
                 on, off = row["classes"]["landed_on_pad"], row["classes"]["landed_off_pad"]
                 lines.append(f"| {ATTRIBUTION_LABEL[name]} | {row['runs']} | {on} | {off} | {row['runs'] - on - off} | "
                              f"{row['touchdowns']} | {fmt(row['cep50_m'])} | {fmt(row['cep95_m'])} |")
+        if stats["lua_refused"]:
+            lines += ["", f"**The Lua label of {len(stats['lua_refused'])} records was refused.** These records say `lua`, "
+                      "but they do not hold the evidence for it (takeover evidence, vehicle log identity, a SCRIPTING "
+                      "MODE record in flight). They are counted as unattributed: " + ", ".join(stats["lua_refused"]) + "."]
         if stats["stale_classes"]:
             lines += ["", f"**Check these {len(stats['stale_classes'])} runs by hand.** Their format 2 records class them "
                       "as a failsafe under the baseline rule (the mode left AUTO), but the vehicle log shows that a "
@@ -481,8 +557,13 @@ def write_tables(records, stats, out):
             lines.append(f"| {FAULT_STYLE[kind][2]} | {row['assigned']} | {row['confirmed']} | {row['measured']} | "
                          f"{row['until_flight_end']} | {row['bound']} | {row['complete']} |")
         lines += ["", "Compare faults only over runs with a confirmed injection. A duration is measured only from the "
-                  "switch-on and the switch-off in the vehicle log. A run with a missing switch-off, or with replies "
-                  "only, has a bound (`runs.csv`: at least, at most), never a measured duration."]
+                  "switch-on and the end of the fault in the vehicle log. A run without a vehicle log, or with a "
+                  "switch-on that only a telemetry reply confirms, has a bound (`runs.csv`: at least, at most) or "
+                  "is unknown, never a measured or whole duration."]
+        if stats["duration_refused"]:
+            lines += ["", f"**The fault duration of {len(stats['duration_refused'])} records was refused.** These records "
+                      "claim a measured or whole duration without vehicle log evidence. They are shown with a bound "
+                      "from their request times: " + ", ".join(stats["duration_refused"]) + "."]
     else:
         lines += ["", "These are format 1 records. The columns show the fault that each seed assigned. Format 1 cannot "
                   "prove that each switch-on request got its own reply, so the columns do not claim an injection."]

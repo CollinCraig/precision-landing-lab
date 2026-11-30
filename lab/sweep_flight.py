@@ -32,7 +32,8 @@ SCRIPTING = 32  # ArduPilot ModeReason::SCRIPTING: a Lua script requested the mo
 # was in force while the vehicle was airborne, before the touchdown. A mode alone (for example
 # GUIDED in a heartbeat) shows that something selected it, not who: a ground station can too.
 TAKEOVER_RULE = ("a MODE record with reason SCRIPTING (32) in the vehicle log, in force while armed and airborne "
-                 "and before the touchdown; a mode seen in telemetry is not enough")
+                 "and before the touchdown (the first of touchdown and disarm ends the credit); a mode seen in "
+                 "telemetry is not enough")
 DURATION_TOLERANCE_S = 0.2  # a measured fault duration this close to the assigned one counts as the whole duration
 
 
@@ -67,17 +68,38 @@ def flight_end(obs):
     return obs["touchdown_s"] if obs["touchdown_s"] is not None else obs["disarmed_s"]
 
 
-def _logged_s(action, log_params):
-    """The time at which the vehicle log shows this parameter request applied, or None.
+def credit_end(timeline):
+    """The simulation time at which Lua credit ends (B5): the first known of the touchdown and the
+    disarm. A mode request after either earns nothing. With neither, the end of the observation."""
+    known = [timeline[key] for key in ("touchdown_s", "disarmed_s") if timeline.get(key) is not None]
+    return min(known) if known else timeline.get("end_s")
+
+
+def _same(value, wanted):
+    return math.isclose(value, wanted, rel_tol=1e-5, abs_tol=1e-9)
+
+
+def _logged(action, log_params):
+    """Where the vehicle log shows this parameter request applied: the index of the PARM record, or None.
 
     It is the first PARM record of the parameter with the requested value at or after the time the
     request was sent. The log start lists every parameter once, before any request, so that list
     never matches a later request."""
     if log_params is None or action["t_sim_s"] is None:
         return None
-    for t, name, value in log_params:
-        if name == action["param"] and t >= action["t_sim_s"] \
-                and math.isclose(value, action["value"], rel_tol=1e-5, abs_tol=1e-9):
+    for index, (t, name, value) in enumerate(log_params):
+        if name == action["param"] and t >= action["t_sim_s"] and _same(value, action["value"]):
+            return index
+    return None
+
+
+def _left_on_value(log_params, on_values, after, before=None):
+    """The time of the first PARM record after index `after` (and before index `before`) that gives a
+    fault parameter another value than its switch-on value, or None. This is the vehicle's own record
+    of the fault ending, whoever asked for it: the sweep, a script or a ground station."""
+    stop = len(log_params) if before is None else before
+    for t, name, value in log_params[after + 1:stop]:
+        if name in on_values and not _same(value, on_values[name]):
             return t
     return None
 
@@ -88,45 +110,57 @@ def exposure(fault, actions, flight_end_s=None, log_params=None):
     `log_params` is the PARM list of the vehicle log (lab.vehicle_log.evidence), or None when the
     run has no readable log. Each parameter request is in one of three states. Logged: the vehicle
     log holds the change, with the autopilot's own time. Replied: only a PARAM_VALUE reply with the
-    requested value came. A reply can be late, so the change happened somewhere between the request
-    and the reply. Open: neither, so the change may never have happened.
+    requested value came. Open: neither, so the change may never have happened.
 
     `injected` is "confirmed" only when every switch-on request is logged or replied. A reply to
     the switch-off request never counts for it. With `flight_end_s` (see flight_end), a switch-on
     that took effect, or may have taken effect, at or after the end of the flight is "after_flight".
 
-    `duration` is the time in flight with the whole fault switched on (B3):
-      measured          the switch-on and the switch-off are both in the vehicle log, and the
-                        switch-off came before the flight ended. `seconds` is the log interval.
-      until_flight_end  the switch-on is in the vehicle log and no switch-off was requested before
-                        the flight ended. `seconds` runs from the logged switch-on to that end.
-      bound             anything else with a confirmed injection, for example a missing switch-off
-                        reply, or replies without a vehicle log. `seconds` is None: only `at_least_s`
-                        and `at_most_s` are known (`at_most_s` is None when nothing limits it).
+    `duration` is the time in flight with the whole fault switched on (B3). Only the vehicle log
+    measures it. The time of a request or of a reply is the time of the latest position sample that
+    the sweep had received: a request time is never later than the change, but a reply time can be
+    earlier than the change that it reports, and two such times can be equal. So times from
+    telemetry never give a measured duration, and never an upper limit of the switch-off.
+      measured          every switch-on is in the vehicle log, and the log holds the record that
+                        ended the fault (a fault parameter left its switch-on value) before the
+                        flight ended. `seconds` is the interval between those log records. The
+                        ending record counts whoever requested it.
+      until_flight_end  every switch-on is in the vehicle log, the log holds no end of the fault
+                        before the flight ended, and no switch-off was requested before that end.
+                        `seconds` runs from the logged switch-on to that end.
+      bound             anything else with a confirmed injection. `seconds` is None: only `at_least_s`
+                        and `at_most_s` are given (`at_most_s` is None when nothing limits it).
+                        With replies alone, `at_least_s` is 0 and `at_most_s` runs from the last
+                        switch-on request to the end of the flight.
       unknown           the injection is not confirmed.
-    `complete` is true only for a measured duration within DURATION_TOLERANCE_S of the assigned one.
+    `duration.basis` names the evidence: "vehicle_log" (measured, until_flight_end), "vehicle_log_and_requests"
+    (a bound from the logged switch-on) or "telemetry" (a bound from request times alone).
+    `on_s` and `off_s` are vehicle log times, or None. `complete` is true only for a measured
+    duration within DURATION_TOLERANCE_S of the assigned one.
     """
     kind = fault["kind"]
-    duration = {"status": "none", "seconds": None, "at_least_s": None, "at_most_s": None,
+    duration = {"status": "none", "basis": None, "seconds": None, "at_least_s": None, "at_most_s": None,
                 "assigned_s": fault.get("duration_s")}
     if kind == "none":
         return {"assigned": "none", "injected": "none", "cleared": "none", "evidence": "none",
                 "on_s": None, "off_s": None, "duration": duration, "complete": True}
     expected = dict(zip(("on", "off"), map(len, fault_actions(fault, 0.0))))
-    spans = {"on": [], "off": []}  # (applied, earliest time, latest time) of each request
+    spans = {"on": [], "off": []}  # (applied, earliest time, latest time) of each request, for the states
+    marks = {"on": [], "off": []}  # (index of the PARM record or None, time the request was sent)
     logged = []
     for action in actions:
-        at = _logged_s(action, log_params)
-        logged.append(at is not None)
+        index = _logged(action, log_params)
+        logged.append(index is not None)
         sent = action["t_sim_s"]
-        if at is not None:
-            span = (True, at, at)
+        if index is not None:
+            span = (True, log_params[index][0], log_params[index][0])
         elif action["confirmed"]:
             reply = action.get("confirmed_t_sim_s")
             span = (True, -math.inf if sent is None else sent, math.inf if reply is None else reply)
         else:
             span = (False, sent, math.inf)
         spans[action["phase"]].append(span)
+        marks[action["phase"]].append((index, sent))
 
     def state(phase):
         chosen = spans[phase]
@@ -139,27 +173,52 @@ def exposure(fault, actions, flight_end_s=None, log_params=None):
                     return "after_flight"
         return "confirmed" if len(chosen) == expected[phase] and all(span[0] for span in chosen) else "unconfirmed"
 
+    def limit(seconds):
+        return None if seconds is None else round(max(0.0, seconds), 6)
+
     injected, cleared = state("on"), state("off")
     on_s = off_s = None
     if injected != "confirmed":
         duration["status"] = "unknown"
-    else:
-        # The whole fault is on from the last switch-on until the first switch-off or the end of the flight.
-        start_low, start_high = max(s[1] for s in spans["on"]), max(s[2] for s in spans["on"])
-        end = math.inf if flight_end_s is None else flight_end_s
-        off_low = min([s[1] for s in spans["off"] if s[1] is not None], default=math.inf)
-        off_high = min([s[2] for s in spans["off"] if s[0]], default=math.inf)
-        low, high = max(0.0, min(off_low, end) - start_high), min(off_high, end) - start_low
-        if start_low == start_high:
-            on_s = start_low
-        if off_low == off_high != math.inf:
-            off_s = off_low
-        if on_s is not None and min(off_low, end) == min(off_high, end) != math.inf:
-            duration.update(status="measured" if off_s is not None and off_s <= end else "until_flight_end",
-                            seconds=round(high, 6))
+    elif all(index is not None for index, _ in marks["on"]):
+        # Every switch-on is in the vehicle log. The whole fault is on from the last of them.
+        ons = [action for action in actions if action["phase"] == "on"]
+        on_values = {action["param"]: action["value"] for action in ons}
+        indexes = [index for index, _ in marks["on"]]
+        start = max(indexes)
+        # A part that left its switch-on value again before the last part went on. Each part is checked
+        # from its own switch-on: the log repeats the other parts of a vector parameter with their
+        # values of that moment, so a part that is not on yet shows its old value there.
+        split = any(_left_on_value(log_params, {action["param"]: action["value"]}, index, start) is not None
+                    for action, index in zip(ons, indexes))
+        on_s = log_params[start][0]
+        to_end = None if flight_end_s is None else flight_end_s - on_s
+        ended = _left_on_value(log_params, on_values, start)
+        # A switch-off whose request time is unknown may have been requested at any time.
+        requested = min([-math.inf if sent is None else sent for _, sent in marks["off"]], default=math.inf)
+        if split:
+            # One part of the fault ended before the last part went on: the whole fault was not on from on_s.
+            duration.update(status="bound", basis="vehicle_log_and_requests", at_least_s=0.0, at_most_s=limit(to_end))
+        elif ended is not None and (flight_end_s is None or ended <= flight_end_s):
+            off_s = ended
+            duration.update(status="measured", basis="vehicle_log", seconds=round(ended - on_s, 6))
+        elif flight_end_s is not None and (ended is not None or requested >= flight_end_s):
+            duration.update(status="until_flight_end", basis="vehicle_log", seconds=round(to_end, 6))
         else:
-            duration.update(status="bound", at_least_s=round(low, 6),
-                            at_most_s=None if high == math.inf else round(high, 6))
+            # The log holds no end of the fault, but a switch-off was requested in flight (or the flight
+            # has no known end). A request time is never later than the change that it asks for.
+            sure = min(requested, math.inf if flight_end_s is None else flight_end_s)
+            duration.update(status="bound", basis="vehicle_log_and_requests",
+                            at_least_s=0.0 if math.isinf(sure) else limit(sure - on_s), at_most_s=limit(to_end))
+    else:
+        # At least one switch-on is known from a reply alone. A reply time is no limit of the change
+        # (see above), so nothing is measured: the fault was on for some time between zero and the
+        # time from the last switch-on request (or log record) to the end of the flight.
+        earliest = max(log_params[index][0] if index is not None else -math.inf if sent is None else sent
+                       for index, sent in marks["on"])
+        open_ended = flight_end_s is None or math.isinf(earliest)
+        duration.update(status="bound", basis="telemetry", at_least_s=0.0,
+                        at_most_s=None if open_ended else limit(flight_end_s - earliest))
     assigned = fault.get("duration_s")
     complete = duration["status"] == "measured" and (
         assigned is None or abs(duration["seconds"] - assigned) <= DURATION_TOLERANCE_S)
@@ -177,7 +236,9 @@ def attribution(scripts, timeline, guided_s, log_modes):
     None when the run has no readable log.
 
     "lua" needs the objective evidence: a MODE record with reason SCRIPTING that was in force in
-    flight. Without it, a run with supplied scripts in which something took the mode away from the
+    flight. The flight ends for this purpose at the first known of the touchdown and the disarm
+    (credit_end): a request after a disarm earns nothing, also when a touchdown is recorded later.
+    Without it, a run with supplied scripts in which something took the mode away from the
     mission (GUIDED seen in telemetry, or a logged mode request by a ground station, RC or companion
     link in flight) is "unattributed": nothing shows that a script asked. Every other run is a
     baseline run. Without supplied scripts a run is always a baseline run.
@@ -189,8 +250,7 @@ def attribution(scripts, timeline, guided_s, log_modes):
     if not scripts:
         return result
     start = timeline["airborne_s"]
-    end = flight_end(timeline)
-    end = timeline.get("end_s") if end is None else end
+    end = credit_end(timeline)
     in_flight = []
     if log_modes is not None and start is not None:
         for index, (t, mode, reason) in enumerate(log_modes):

@@ -41,18 +41,31 @@ def synthetic_record(index, east, north, cls="landed_on_pad", fault="none", inje
         measured = fault != "none" and injected == "confirmed"
         exposure.update(evidence="none" if fault == "none" else "vehicle_log", on_s=None, off_s=None, duration={
             "status": "none" if fault == "none" else "measured" if measured else "unknown",
+            "basis": "vehicle_log" if measured else None,
             "seconds": 2.0 if measured else None, "at_least_s": None, "at_most_s": None,
             "assigned_s": None if fault == "none" else 2.0})
     kind = took if isinstance(took, str) else "lua" if took else "baseline"
-    return {"format": "pll-sweep-run", "format_version": version, "synthetic": True,
-            "run_id": f"SYNTHETIC-{index:03d}", "seed": index, "suite": dict(SUITE),
-            "arm": "scripts" if scripts else "baseline",
-            "controller": {"kind": kind, "label": "synthetic fixture", "scripts_supplied": scripts},
-            "evidence": "synthetic fixture",
-            "conditions": {"wind": {"speed_mps": 1.0, "direction_deg": 90.0, "turbulence_mps": 0.1},
-                           "fault": {"kind": fault}},
-            "pad": {"north_m": 20, "east_m": 10, "radius_m": 0.25},
-            "outcome": {"class": cls, "detail": "synthetic"}, "fault_exposure": exposure, "touchdown": touchdown}
+    record = {"format": "pll-sweep-run", "format_version": version, "synthetic": True,
+              "run_id": f"SYNTHETIC-{index:03d}", "seed": index, "suite": dict(SUITE),
+              "arm": "scripts" if scripts else "baseline",
+              "controller": {"kind": kind, "label": "synthetic fixture", "scripts_supplied": scripts},
+              "evidence": "synthetic fixture",
+              "conditions": {"wind": {"speed_mps": 1.0, "direction_deg": 90.0, "turbulence_mps": 0.1},
+                             "fault": {"kind": fault}},
+              "pad": {"north_m": 20, "east_m": 10, "radius_m": 0.25},
+              "outcome": {"class": cls, "detail": "synthetic"}, "fault_exposure": exposure, "touchdown": touchdown}
+    if version == 3:
+        # What a format 3 record holds beside its labels: the timeline, the identity of the vehicle log and
+        # its MODE records, and for a Lua run the takeover evidence. The plotter checks a label against them.
+        modes = [[24.5, AUTO, GCS_COMMAND]] + ([[61.0, GUIDED, SCRIPTING]] if kind == "lua" else [])
+        record.update(timeline_sim_s=dict(TIMELINE),
+                      vehicle_log={"file": "sitl/logs/00000001.BIN", "sha256": "5" * 64, "modes": modes, "error": None})
+        if kind == "lua":
+            record["controller"]["takeover"] = {
+                "observed": True, "t_sim_s": 61.0, "guided_seen_s": 61.2, "detail": "synthetic fixture",
+                "evidence": {"source": "vehicle log, MODE record", "reason": SCRIPTING, "reason_name": "SCRIPTING",
+                             "mode": GUIDED, "t_log_s": 61.0, "records": 1}}
+    return record
 
 
 def format_2_record(index, scripts=None, guided_s=None, fault="none", actions=(), **fields):
@@ -433,8 +446,8 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual([row["fault_duration_status"] for row in rows], ["bound", "measured", "measured", "bound"])
         self.assertEqual([row["fault_evidence"] for row in rows], ["replies", "vehicle_log", "vehicle_log", "replies"])
         self.assertEqual(rows[0]["fault_duration_s"], "", "replies never give a measured duration")
-        self.assertAlmostEqual(float(rows[0]["fault_duration_at_least_s"]), 0.1)
-        self.assertAlmostEqual(float(rows[0]["fault_duration_at_most_s"]), 3.1)
+        self.assertAlmostEqual(float(rows[0]["fault_duration_at_least_s"]), 0.0)   # replies prove no more than this
+        self.assertAlmostEqual(float(rows[0]["fault_duration_at_most_s"]), 20.0)   # request at 60.0 s, touchdown at 80.0 s
         self.assertAlmostEqual(float(rows[1]["fault_duration_s"]), 0.2)   # the log: the fault lasted 0.2 s of 3 s
         self.assertAlmostEqual(float(rows[2]["fault_duration_s"]), 3.02)
         self.assertEqual(rows[3]["fault_duration_s"], "", "a missing switch-off is never a measured duration")
@@ -442,7 +455,104 @@ class StatisticsTests(unittest.TestCase):
         self.assertAlmostEqual(float(rows[3]["fault_duration_at_most_s"]), 17.15)  # to the touchdown at 80.0 s
         self.assertEqual(rows[3]["fault_duration_assigned_s"], "3.0")
 
+    def test_without_the_vehicle_log_no_fault_is_measured_or_whole(self):
+        """B3, round 1 review: with the vehicle log withheld, 44 of the 67 saved faults were still shown as
+        measured and whole, because a request and its reply can carry one and the same time. Without the
+        log every confirmed fault is a bound, also one that was still on at the touchdown."""
+        def action(phase, at):
+            return {"t_sim_s": at, "param": "SIM_GPS1_ENABLE", "value": 0.0 if phase == "on" else 1.0, "phase": phase,
+                    "confirmed": True, "confirmed_t_sim_s": at}
+        same_time = [action("on", 60.0), action("off", 63.0)]   # each reply has the time of its request
+        landed = [action("on", 78.0)]                           # still on at the touchdown at 80.0 s
+        records = [format_2_record(0, fault="gps_loss", actions=same_time), format_2_record(1, fault="gps_loss", actions=landed),
+                   format_2_record(2, fault="gps_loss", actions=same_time)]
+        folder = self.tmp / "withheld"
+        write_sweep(folder, records)
+        write_log(folder / "SYNTHETIC-002", params=[(60.01, "SIM_GPS1_ENABLE", 0.0), (63.02, "SIM_GPS1_ENABLE", 1.0)])
+        stats = self.stats(folder)
+        self.assertEqual(stats["exposure"]["gps_loss"], {"assigned": 3, "confirmed": 3, "measured": 1, "until_flight_end": 0,
+                                                         "bound": 2, "complete": 1})
+        summary, rows = self.tables(folder)
+        self.assertIn("| GPS loss | 3 | 3 | 1 | 0 | 2 | 1 |", summary)
+        self.assertIn("never a measured or whole duration", summary)
+        self.assertEqual([row["fault_duration_status"] for row in rows], ["bound", "bound", "measured"])
+        self.assertEqual([row["fault_whole_duration"] for row in rows], ["False", "False", "True"])
+        self.assertEqual([row["fault_duration_s"] for row in rows[:2]], ["", ""])
+        self.assertEqual([row["fault_evidence"] for row in rows], ["replies", "replies", "vehicle_log"])
+
+    def test_a_format_3_duration_claim_needs_the_vehicle_log_in_the_record(self):
+        """B3: a format 3 record that claims a measured, whole duration from replies, or without naming its
+        vehicle log, is not repeated. The plotter shows the bound that its request times prove."""
+        def action(phase, at):
+            return {"t_sim_s": at, "param": "SIM_GPS1_ENABLE", "value": 0.0 if phase == "on" else 1.0, "phase": phase,
+                    "confirmed": True, "confirmed_t_sim_s": at}
+        records = [synthetic_record(index, 0.1, 0.0, fault="gps_loss") for index in range(3)]
+        for record in records:
+            record["conditions"]["fault"]["duration_s"] = 3.0
+            record["fault_actions"] = [action("on", 60.0), action("off", 63.0)]
+        # What the earlier code wrote for a run whose log could not be read: measured and whole, from replies.
+        records[0]["fault_exposure"].update(evidence="replies")
+        del records[0]["fault_exposure"]["duration"]["basis"]
+        records[1]["vehicle_log"].update(file=None, sha256=None, modes=None, error="no vehicle log in sitl/logs")
+        folder = self.tmp / "claims"
+        write_sweep(folder, records)
+        stats = self.stats(folder)
+        self.assertEqual(stats["exposure"]["gps_loss"], {"assigned": 3, "confirmed": 3, "measured": 1, "until_flight_end": 0,
+                                                         "bound": 2, "complete": 1})
+        self.assertEqual(stats["duration_refused"], ["SYNTHETIC-000", "SYNTHETIC-001"])
+        summary, rows = self.tables(folder)
+        self.assertIn("**The fault duration of 2 records was refused.**", summary)
+        self.assertEqual([row["fault_duration_status"] for row in rows], ["bound", "bound", "measured"])
+        self.assertEqual([row["fault_whole_duration"] for row in rows], ["False", "False", "True"])
+
+    def test_aborts_that_also_logged_a_failsafe_are_counted_in_the_summary(self):
+        """Round 1 review: abort ranks before failsafe, so the failsafe row can read 0 while abort runs
+        hold a failsafe message. The summary says how many do."""
+        records = [synthetic_record(index, 0.1, 0.0, cls="abort") for index in range(4)] + [synthetic_record(4, 0.1, 0.0)]
+        seen = ["EKF variance", "EKF Failsafe: changed to LAND Mode", "Radio Failsafe", None]
+        for record, text in zip(records, seen):
+            record["outcome"]["observed"] = {"crash_text": None, "abort": "PLL-ABORT: synthetic", "failsafe": text,
+                                             "disarmed": True, "touchdown": "on_pad"}
+        folder = self.tmp / "overlap"
+        write_sweep(folder, records)
+        stats = self.stats(folder)
+        self.assertEqual(stats["totals"]["failsafe"], 0)
+        summary = self.tables(folder)[0]
+        self.assertIn("2 of 4 aborts also logged an EKF failsafe message; 1 of 4 aborts also logged another failsafe message.",
+                      summary)
+        self.assertEqual(stats["abort_overlap"], {"aborts": 4, "ekf_failsafe": 2, "other_failsafe": 1})
+        self.assertIn("the failsafe row does not count these runs", summary)
+        # No overlap, no sentence: the first fixture sweep has no abort.
+        self.assertNotIn("also logged", self.tables(self.folder)[0])
+
     # --- B5: scripts alone are not a controller ----------------------------------------------------
+    def test_a_format_3_lua_label_without_its_evidence_is_refused(self):
+        """B5, round 1 review: a format 3 record with `controller.kind` "lua" was shown as a Lua run also
+        when it held no takeover evidence and no vehicle log, and the title then spoke of MODE evidence.
+        The plotter checks the label against the evidence inside the record."""
+        records = [synthetic_record(index, 0.1, 0.0, scripts=SCRIPTS, took=True) for index in range(5)]
+        del records[1]["controller"]["takeover"]                      # no takeover evidence
+        del records[1]["vehicle_log"]                                 # and no vehicle log
+        records[2]["vehicle_log"].update(sha256=None, modes=None)     # the log could not be read
+        records[3]["vehicle_log"]["modes"] = [[24.5, AUTO, GCS_COMMAND], [81.0, GUIDED, SCRIPTING]]  # after the touchdown
+        records[4]["timeline_sim_s"].update(disarmed_s=50.0)          # the request at 61.0 s came after a disarm
+        folder = self.tmp / "claimed"
+        write_sweep(folder, records)
+        stats = self.stats(folder)
+        self.assertEqual((stats["takeovers"], stats["unattributed"]), (1, 4))
+        self.assertEqual(stats["lua_refused"], ["SYNTHETIC-001", "SYNTHETIC-002", "SYNTHETIC-003", "SYNTHETIC-004"])
+        title = sweep_plot.headline(stats)[0]
+        self.assertNotIn("in every run", title)
+        self.assertIn("MIXED: a Lua script took control in 1 of 5 runs", title)
+        summary, rows = self.tables(folder)
+        self.assertIn("**The Lua label of 4 records was refused.**", summary)
+        self.assertEqual([row["controller"] for row in rows],
+                         ["lua_took_control"] + ["unattributed_mode_change_requester_not_shown"] * 4)
+        self.assertIn("no takeover evidence", rows[1]["controller_evidence"])
+        self.assertIn("names no vehicle log", rows[2]["controller_evidence"])
+        self.assertIn("before the touchdown and the disarm", rows[3]["controller_evidence"])
+        self.assertIn("before the touchdown and the disarm", rows[4]["controller_evidence"])
+
     def test_loaded_scripts_without_a_takeover_are_not_called_a_lua_controller(self):
         def sweep_of(name, took):
             folder = self.tmp / name

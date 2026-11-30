@@ -475,8 +475,11 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(seen["evidence"], "replies")
         duration = seen["duration"]
         self.assertEqual((duration["status"], duration["seconds"], duration["assigned_s"]), ("bound", None, 3.0))
-        self.assertAlmostEqual(duration["at_least_s"], 0.1)   # switch-off sent, minus the switch-on reply
-        self.assertAlmostEqual(duration["at_most_s"], 3.1)    # switch-off reply, minus the switch-on request
+        # A reply time is no limit of the change that it reports (round 1 review): the only limits that
+        # telemetry proves are zero and the time from the switch-on request to the end of the flight.
+        self.assertEqual((duration["basis"], duration["at_least_s"]), ("telemetry", 0.0))
+        self.assertAlmostEqual(duration["at_most_s"], 20.0)
+        self.assertEqual((seen["on_s"], seen["off_s"]), (None, None), "telemetry gives no switch time")
         # The vehicle log settles it. The autopilot applied the switch-on late, at 12.85 s: a 0.2 s fault.
         log = [[5.0, "SIM_GPS1_ENABLE", 1.0], [12.85, "SIM_GPS1_ENABLE", 0.0], [13.05, "SIM_GPS1_ENABLE", 1.0]]
         short = sweep_flight.exposure(loss, actions, 30.0, log)
@@ -501,8 +504,9 @@ class TrackerTests(unittest.TestCase):
             duration = seen["duration"]
             self.assertEqual((seen["injected"], seen["cleared"], seen["complete"]), ("confirmed", "unconfirmed", False))
             self.assertEqual((duration["status"], duration["seconds"]), ("bound", None), "never a measured value")
-            self.assertAlmostEqual(duration["at_least_s"], 0.1 if log is None else 0.15)
+            self.assertAlmostEqual(duration["at_least_s"], 0.0 if log is None else 0.15)
             self.assertAlmostEqual(duration["at_most_s"], 20.0 if log is None else 17.15)
+            self.assertEqual(duration["basis"], "telemetry" if log is None else "vehicle_log_and_requests")
             self.assertIsNone(seen["off_s"])
         # No end of the flight is known either (a timeout in the air): nothing limits the duration.
         open_end = sweep_flight.exposure(loss, actions, None)["duration"]
@@ -510,6 +514,80 @@ class TrackerTests(unittest.TestCase):
         # A lost reply does not hide a switch-off that the vehicle log holds.
         logged = sweep_flight.exposure(loss, actions, 30.0, [[10.0, "SIM_GPS1_ENABLE", 0.0], [13.0, "SIM_GPS1_ENABLE", 1.0]])
         self.assertEqual((logged["cleared"], logged["duration"]["status"], logged["complete"]), ("confirmed", "measured", True))
+
+    def test_replies_alone_never_measure_or_complete_a_fault(self):
+        """B3, round 1 review: a request and its reply carry the time of the latest position sample, so
+        they can share one time. The earlier code took two equal limits for a logged time: with the
+        vehicle log withheld, 44 of the 67 saved faults came out measured and complete. Seed 5209 had
+        2.65 s from replies (measured, complete) where its log holds 2.679761 s."""
+        loss = {"kind": "gps_loss", "start_after_descent_s": 2.0, "duration_s": 2.65}
+        actions = [self.loss_action("on", 70.0, 70.0), self.loss_action("off", 72.65, 72.65)]
+        for log in (None, []):  # no readable log, and a log without any record of the fault
+            seen = sweep_flight.exposure(loss, actions, 90.0, log)
+            duration = seen["duration"]
+            self.assertEqual((seen["injected"], seen["evidence"]), ("confirmed", "replies"))
+            self.assertEqual((duration["status"], duration["seconds"]), ("bound", None), "replies alone never measure")
+            self.assertFalse(seen["complete"], "replies alone never give the whole duration")
+            self.assertEqual(duration["basis"], "telemetry")
+            self.assertEqual((seen["on_s"], seen["off_s"]), (None, None))
+            self.assertEqual((duration["at_least_s"], duration["at_most_s"]), (0.0, 20.0))
+        # The fault was still on at the touchdown by the replies: also a bound, never a duration to the end.
+        landed = sweep_flight.exposure(loss, actions[:1], 71.0)
+        self.assertEqual((landed["duration"]["status"], landed["duration"]["seconds"]), ("bound", None))
+        late = sweep_flight.exposure(loss, [actions[0], self.loss_action("off", 95.0, 95.0)], 71.0)
+        self.assertEqual((late["duration"]["status"], late["duration"]["seconds"]), ("bound", None))
+        # Two parts, one in the log and one known from its reply only: still nothing measured.
+        baro = {"kind": "stale_altitude", "duration_s": 2.0}
+        parts = [{"t_sim_s": 70.0, "param": name, "value": value, "phase": phase, "confirmed": True, "confirmed_t_sim_s": t}
+                 for phase, value, t in (("on", 1.0, 70.0), ("off", 0.0, 72.0)) for name in ("SIM_BARO_FREEZE", "SIM_BAR2_FREEZE")]
+        for part in parts[2:]:
+            part["t_sim_s"] = 72.0
+        half = sweep_flight.exposure(baro, parts, 90.0, [[70.01, "SIM_BARO_FREEZE", 1.0], [72.01, "SIM_BARO_FREEZE", 0.0]])
+        self.assertEqual((half["injected"], half["duration"]["status"], half["duration"]["basis"], half["complete"]),
+                         ("confirmed", "bound", "telemetry", False))
+        # The reply of seed 5200 came with 88.637 s, and the log put the change at 88.649526 s: the log decides.
+        real = sweep_flight.exposure(loss, [self.loss_action("on", 88.6, 88.637), self.loss_action("off", 91.25, 91.3)], 99.0,
+                                     [[88.649526, "SIM_GPS1_ENABLE", 0.0], [91.31, "SIM_GPS1_ENABLE", 1.0]])
+        self.assertEqual((real["on_s"], real["duration"]["status"], real["duration"]["basis"]), (88.649526, "measured", "vehicle_log"))
+        self.assertTrue(real["complete"])
+
+    def test_a_logged_clearing_that_the_sweep_did_not_request_ends_the_fault(self):
+        """B3, round 1 review: the switch-on is logged at 10 s, the log holds a switch-off at 11 s that
+        the sweep never requested, and the vehicle lands at 30 s. The earlier code said 20 s to the end
+        of the flight. The parameter was on for 1 s."""
+        loss = {"kind": "gps_loss", "duration_s": 3.0}
+        log = [[5.0, "SIM_GPS1_ENABLE", 1.0], [10.0, "SIM_GPS1_ENABLE", 0.0], [11.0, "SIM_GPS1_ENABLE", 1.0]]
+        seen = sweep_flight.exposure(loss, [self.loss_action("on", 9.98, 10.0)], 30.0, log)
+        self.assertEqual((seen["duration"]["status"], seen["duration"]["seconds"], seen["off_s"]), ("measured", 1.0, 11.0))
+        self.assertEqual((seen["cleared"], seen["complete"]), ("not_sent", False))
+        # The same before the sweep's own, later switch-off: the first end in the log counts.
+        both = sweep_flight.exposure(loss, [self.loss_action("on", 9.98, 10.0), self.loss_action("off", 13.0, 13.1)], 30.0,
+                                     log + [[13.05, "SIM_GPS1_ENABLE", 1.0]])
+        self.assertEqual((both["duration"]["status"], both["duration"]["seconds"]), ("measured", 1.0))
+        # One part of a two-part fault left its value before the other part went on: the whole fault was
+        # never shown on, so nothing is measured.
+        baro = {"kind": "stale_altitude", "duration_s": 2.0}
+        on = [{"t_sim_s": 10.0, "param": name, "value": 1.0, "phase": "on", "confirmed": True, "confirmed_t_sim_s": 10.1}
+              for name in ("SIM_BARO_FREEZE", "SIM_BAR2_FREEZE")]
+        split = sweep_flight.exposure(baro, on, 30.0, [[10.0, "SIM_BARO_FREEZE", 1.0], [10.2, "SIM_BARO_FREEZE", 0.0],
+                                                       [10.4, "SIM_BAR2_FREEZE", 1.0]])
+        self.assertEqual((split["duration"]["status"], split["duration"]["seconds"], split["duration"]["at_least_s"]),
+                         ("bound", None, 0.0))
+        # A real log repeats the whole vector when one part changes (seed 5225 of the 100 run Lua sweep):
+        # the second part shows its old value after the first part went on. That is no end of the fault.
+        glitch = {"kind": "gps_glitch", "duration_s": 4.6, "offset_m": 5.33, "bearing_deg": 9.9}
+        x, y = 4.716723646869874e-05, 1.0094432770016977e-05
+        requests = [{"t_sim_s": t, "param": "SIM_GPS1_GLTCH_" + axis, "value": value, "phase": phase, "confirmed": True,
+                     "confirmed_t_sim_s": t} for phase, t, pair in (("on", 69.597, (x, y)), ("off", 74.199, (0.0, 0.0)))
+                    for axis, value in zip("XY", pair)]
+        vector = [[69.64713, "SIM_GPS1_GLTCH_X", x], [69.647963, "SIM_GPS1_GLTCH_X", x], [69.647963, "SIM_GPS1_GLTCH_Y", 0.0],
+                  [69.647963, "SIM_GPS1_GLTCH_Z", 0.0], [69.649629, "SIM_GPS1_GLTCH_Y", y], [69.650462, "SIM_GPS1_GLTCH_Y", y],
+                  [74.219467, "SIM_GPS1_GLTCH_X", 0.0], [74.2203, "SIM_GPS1_GLTCH_X", 0.0], [74.2203, "SIM_GPS1_GLTCH_Y", y],
+                  [74.2203, "SIM_GPS1_GLTCH_Z", 0.0], [74.221966, "SIM_GPS1_GLTCH_Y", 0.0]]
+        whole = sweep_flight.exposure(glitch, requests, 82.999, vector)
+        self.assertEqual((whole["duration"]["status"], whole["on_s"], whole["off_s"], whole["complete"]),
+                         ("measured", 69.649629, 74.219467, True))
+        self.assertAlmostEqual(whole["duration"]["seconds"], 4.569838)
 
     def test_the_log_start_never_counts_as_a_parameter_request(self):
         """The log lists every parameter once at its start. That list holds the switch-off value of each
@@ -552,7 +630,7 @@ class TrackerTests(unittest.TestCase):
         # The same landing with a reply only: the switch-on time is not exact, so the time is a bound.
         replied = exposure(loss, [action("on", 70.0, 70.1)], 71.5)["duration"]
         self.assertEqual((replied["status"], replied["seconds"]), ("bound", None))
-        self.assertAlmostEqual(replied["at_least_s"], 1.4)
+        self.assertAlmostEqual(replied["at_least_s"], 0.0)
         self.assertAlmostEqual(replied["at_most_s"], 1.5)
         self.assertEqual(exposure(loss, [action("on", 70.0, None)], 71.5)["duration"]["status"], "unknown")  # never confirmed
         obs = observation()
@@ -618,6 +696,27 @@ class AttributionTests(unittest.TestCase):
         # No touchdown seen: the flight ends at the disarm.
         self.assertEqual(self.who(self.START + [[82.0, GUIDED, SCRIPTING]], touchdown_s=None)["kind"], "lua")
         self.assertEqual(self.who(self.START + [[83.5, GUIDED, SCRIPTING]], touchdown_s=None)["kind"], "baseline")
+
+    def test_a_scripting_request_after_the_disarm_earns_nothing(self):
+        """B5, round 1 review: airborne at 5 s, disarm at 10 s, a GUIDED request by a script at 12 s and a
+        touchdown recorded at 20 s. The earlier code ended the flight at the touchdown and gave Lua credit.
+        The credit ends at the first of the disarm and the touchdown."""
+        late = {"armed_s": 2.0, "airborne_s": 5.0, "disarmed_s": 10.0, "touchdown_s": 20.0, "end_s": 21.0}
+        modes = [[1.0, AUTO, GCS_COMMAND], [12.0, GUIDED, SCRIPTING]]
+        after_disarm = sweep_flight.attribution(True, late, None, modes)
+        self.assertEqual((after_disarm["kind"], after_disarm["observed"], after_disarm["evidence"]), ("baseline", False, None))
+        self.assertEqual(after_disarm["mode_changes_in_flight"], [[1.0, AUTO, GCS_COMMAND]])
+        self.assertEqual(sweep_flight.credit_end(late), 10.0)
+        # At the disarm itself: no credit. Just before it: credit.
+        self.assertEqual(sweep_flight.attribution(True, late, None, modes[:1] + [[10.0, GUIDED, SCRIPTING]])["kind"], "baseline")
+        self.assertEqual(sweep_flight.attribution(True, late, None, modes[:1] + [[9.9, GUIDED, SCRIPTING]])["kind"], "lua")
+        # GUIDED seen in telemetry does not turn the late request into credit: the run is unattributed.
+        self.assertEqual(sweep_flight.attribution(True, late, 12.1, modes)["kind"], "unattributed")
+        # The usual order (touchdown, then disarm) is unchanged, and a request after the touchdown earns nothing.
+        usual = dict(self.TIMELINE)
+        self.assertEqual(sweep_flight.credit_end(usual), 80.0)
+        self.assertEqual(self.who(self.START + [[81.0, GUIDED, SCRIPTING]])["kind"], "baseline")
+        self.assertEqual(sweep_flight.credit_end({"touchdown_s": None, "disarmed_s": None, "end_s": 84.0}), 84.0)
 
     def test_a_failsafe_or_no_change_is_a_baseline_run_and_no_scripts_is_always_baseline(self):
         failsafe = self.who(self.START + [[70.0, LAND, EKF_FAILSAFE]])
@@ -1003,8 +1102,9 @@ class RunTests(unittest.TestCase):
         self.assertEqual((replies_only["injected"], replies_only["cleared"], replies_only["evidence"],
                           replies_only["complete"]), ("confirmed", "confirmed", "replies", False))
         self.assertEqual((replies_only["duration"]["status"], replies_only["duration"]["seconds"]), ("bound", None))
-        self.assertAlmostEqual(replies_only["duration"]["at_least_s"], assigned - 0.1, places=5)
-        self.assertAlmostEqual(replies_only["duration"]["at_most_s"], assigned + 0.05, places=5)
+        # Replies prove only: between zero and the time from the switch-on request (62.0 s) to the touchdown (80.0 s).
+        self.assertEqual((replies_only["duration"]["basis"], replies_only["duration"]["at_least_s"]), ("telemetry", 0.0))
+        self.assertAlmostEqual(replies_only["duration"]["at_most_s"], 18.0, places=5)
         self.vehicle_log = {"params": [(24.5, "SIM_GPS1_ENABLE", 1.0), (62.02, "SIM_GPS1_ENABLE", 0.0),
                                        (off + 0.02, "SIM_GPS1_ENABLE", 1.0)]}
         self.out = self.tmp / "logged"
