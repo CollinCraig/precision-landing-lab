@@ -70,7 +70,8 @@ def flight_end(obs):
 
 def credit_end(timeline):
     """The simulation time at which Lua credit ends (B5): the first known of the touchdown and the
-    disarm. A mode request after either earns nothing. With neither, the end of the observation."""
+    disarm. A mode request after either earns nothing. With neither, the end of the observation.
+    None when the timeline holds none of the three: such a timeline has no end and earns no credit."""
     known = [timeline[key] for key in ("touchdown_s", "disarmed_s") if timeline.get(key) is not None]
     return min(known) if known else timeline.get("end_s")
 
@@ -242,6 +243,11 @@ def attribution(scripts, timeline, guided_s, log_modes):
     mission (GUIDED seen in telemetry, or a logged mode request by a ground station, RC or companion
     link in flight) is "unattributed": nothing shows that a script asked. Every other run is a
     baseline run. Without supplied scripts a run is always a baseline run.
+
+    The credit window runs from airborne_s to credit_end and must be longer than zero. A MODE record
+    counts only when the time it was in force overlaps that window for more than zero seconds. So a
+    disarm at the time of the takeoff earns nothing. A timeline with a takeoff and no end at all (no
+    touchdown, no disarm, no end of the observation) is "unattributed": the flight cannot be placed.
     """
     from .vehicle_log import EXTERNAL_REASONS, reason_name
     result = {"kind": "baseline", "observed": False, "t_sim_s": None, "rule": TAKEOVER_RULE, "evidence": None,
@@ -251,11 +257,16 @@ def attribution(scripts, timeline, guided_s, log_modes):
         return result
     start = timeline["airborne_s"]
     end = credit_end(timeline)
+    if start is not None and end is None:
+        result.update(kind="unattributed", detail="the timeline has a takeoff and no end (no touchdown, no disarm, no "
+                      "end of the observation), so no mode request can be placed in the flight. This run counts "
+                      "neither for the Lua controller nor as a clean baseline")
+        return result
     in_flight = []
-    if log_modes is not None and start is not None:
+    if log_modes is not None and start is not None and end > start:
         for index, (t, mode, reason) in enumerate(log_modes):
             until = log_modes[index + 1][0] if index + 1 < len(log_modes) else math.inf
-            if until > start and (end is None or t < end):
+            if max(t, start) < min(until, end):
                 in_flight.append([t, mode, reason])
     result["mode_changes_in_flight"] = in_flight[:20]
     scripted = [change for change in in_flight if change[2] == SCRIPTING]

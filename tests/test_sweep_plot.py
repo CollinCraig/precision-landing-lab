@@ -4,6 +4,7 @@ All data here is SYNTHETIC FIXTURE DATA made by synthetic_record(). It is marked
 and the plotter then prints that on every output. No number here is a flight result.
 """
 import csv
+import hashlib
 import importlib.util
 import json
 import math
@@ -505,6 +506,42 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual([row["fault_duration_status"] for row in rows], ["bound", "bound", "measured"])
         self.assertEqual([row["fault_whole_duration"] for row in rows], ["False", "False", "True"])
 
+    def test_a_format_3_duration_comes_from_the_vehicle_log_of_the_run_when_it_is_there(self):
+        """B3, round 2 review: the earlier scorer wrote 20 s to the end of the flight for a fault that the
+        log shows on for 1 s (an unrequested clearing). The plotter repeated the 20 s although the log named
+        by the record lay beside it. With that log in the run folder, the log decides."""
+        on = {"t_sim_s": 59.98, "param": "SIM_GPS1_ENABLE", "value": 0.0, "phase": "on", "confirmed": True,
+              "confirmed_t_sim_s": 60.0}
+        records = [synthetic_record(index, 0.1, 0.0, fault="gps_loss") for index in range(3)]
+        folder = self.tmp / "contradicted"
+        params = [(5.0, "SIM_GPS1_ENABLE", 1.0), (60.0, "SIM_GPS1_ENABLE", 0.0), (61.0, "SIM_GPS1_ENABLE", 1.0)]
+        digest = hashlib.sha256(write_log(self.tmp / "one-log", params=params).read_bytes()).hexdigest()
+        for record in records:
+            record["conditions"]["fault"]["duration_s"] = 1.0
+            record["fault_actions"] = [on]
+            record["vehicle_log"]["sha256"] = digest
+        # What the earlier code saved: the switch-on in the log, no requested switch-off, so "to the touchdown".
+        for record in records[:2]:
+            record["fault_exposure"].update(evidence="vehicle_log", on_s=60.0, off_s=None, complete=False, cleared="not_sent")
+            record["fault_exposure"]["duration"] = {"status": "until_flight_end", "seconds": 20.0, "at_least_s": None,
+                                                    "at_most_s": None, "assigned_s": 1.0}
+        records[1]["vehicle_log"]["sha256"] = "5" * 64   # this record names another log than the one in its folder
+        # What the current code saves for this log.
+        records[2]["fault_exposure"].update(on_s=60.0, off_s=61.0, complete=True, cleared="not_sent")
+        records[2]["fault_exposure"]["duration"].update(seconds=1.0, assigned_s=1.0)
+        write_sweep(folder, records)
+        for record in records:
+            write_log(folder / record["run_id"], params=params)   # the same bytes in every run folder
+        summary, rows = self.tables(folder)
+        self.assertEqual([float(row["fault_duration_s"]) for row in rows], [1.0, 20.0, 1.0])
+        self.assertEqual([row["fault_duration_status"] for row in rows], ["measured", "until_flight_end", "measured"])
+        self.assertEqual([row["fault_whole_duration"] for row in rows], ["True", "False", "True"])
+        stats = self.stats(folder)
+        self.assertEqual(stats["duration_replaced"], ["SYNTHETIC-000"])
+        self.assertEqual(stats["duration_refused"], [])
+        self.assertIn("**The fault duration of 1 records was replaced.**", summary)
+        self.assertIn("| GPS loss | 3 | 3 | 2 | 1 | 0 | 2 |", summary)
+
     def test_aborts_that_also_logged_a_failsafe_are_counted_in_the_summary(self):
         """Round 1 review: abort ranks before failsafe, so the failsafe row can read 0 while abort runs
         hold a failsafe message. The summary says how many do."""
@@ -552,6 +589,22 @@ class StatisticsTests(unittest.TestCase):
         self.assertIn("names no vehicle log", rows[2]["controller_evidence"])
         self.assertIn("before the touchdown and the disarm", rows[3]["controller_evidence"])
         self.assertIn("before the touchdown and the disarm", rows[4]["controller_evidence"])
+
+    def test_a_format_3_lua_label_needs_a_flight_window_with_an_end_after_its_start(self):
+        """B5, round 2 review: the plotter kept the Lua label of a record with the takeoff and the disarm at
+        one time (61.5 s, request at 61.0 s), and of a record whose timeline held only the takeoff."""
+        records = [synthetic_record(index, 0.1, 0.0, scripts=SCRIPTS, took=True) for index in range(3)]
+        records[1]["timeline_sim_s"].update(airborne_s=61.5, disarmed_s=61.5)
+        records[2]["timeline_sim_s"] = {"airborne_s": 44.0}
+        folder = self.tmp / "windows"
+        write_sweep(folder, records)
+        stats = self.stats(folder)
+        self.assertEqual((stats["takeovers"], stats["unattributed"]), (1, 2))
+        self.assertEqual(stats["lua_refused"], ["SYNTHETIC-001", "SYNTHETIC-002"])
+        self.assertNotIn("in every run", sweep_plot.headline(stats)[0])
+        rows = self.tables(folder)[1]
+        self.assertEqual([row["controller"] for row in rows],
+                         ["lua_took_control"] + ["unattributed_mode_change_requester_not_shown"] * 2)
 
     def test_loaded_scripts_without_a_takeover_are_not_called_a_lua_controller(self):
         def sweep_of(name, took):

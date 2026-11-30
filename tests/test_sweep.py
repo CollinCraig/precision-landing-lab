@@ -718,6 +718,29 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual(self.who(self.START + [[81.0, GUIDED, SCRIPTING]])["kind"], "baseline")
         self.assertEqual(sweep_flight.credit_end({"touchdown_s": None, "disarmed_s": None, "end_s": 84.0}), 84.0)
 
+    def test_an_empty_or_open_ended_flight_window_earns_no_lua_credit(self):
+        """B5, round 2 review: a SCRIPTING request at 61 s with the takeoff and the disarm both at 61.5 s
+        earned Lua credit, although the window from the takeoff to the disarm is empty. So did a timeline
+        that held only the takeoff time. A window needs an end after its start."""
+        modes = [[24.5, AUTO, GCS_COMMAND], [61.0, GUIDED, SCRIPTING]]
+        empty = self.who(modes, airborne_s=61.5, disarmed_s=61.5)
+        self.assertEqual((empty["kind"], empty["observed"], empty["evidence"]), ("baseline", False, None))
+        self.assertEqual(empty["mode_changes_in_flight"], [])
+        self.assertEqual(self.who(modes, guided_s=61.2, airborne_s=61.5, disarmed_s=61.5)["kind"], "unattributed")
+        self.assertEqual(self.who(modes, airborne_s=61.5, disarmed_s=61.0)["kind"], "baseline", "an end before the start")
+        # One hundredth of a second of flight under the request is a window.
+        self.assertEqual(self.who(modes, airborne_s=61.5, disarmed_s=61.51)["kind"], "lua")
+        # A timeline without any end: nothing places the request in the flight, and nothing shows a clean baseline.
+        for timeline in ({"airborne_s": 44.0}, {"airborne_s": 44.0, "touchdown_s": None, "disarmed_s": None, "end_s": None}):
+            open_ended = sweep_flight.attribution(True, timeline, None, modes)
+            self.assertEqual((open_ended["kind"], open_ended["observed"], open_ended["evidence"]), ("unattributed", False, None))
+            self.assertIn("no end", open_ended["detail"])
+            self.assertEqual(sweep_flight.attribution(True, timeline, None, None)["kind"], "unattributed")
+            self.assertEqual(sweep_flight.attribution(False, timeline, None, modes)["kind"], "baseline", "no scripts supplied")
+        # The end of the observation still closes the window when neither a touchdown nor a disarm was seen.
+        self.assertEqual(self.who(modes, touchdown_s=None, disarmed_s=None)["kind"], "lua")
+        self.assertEqual(self.who(modes[:1] + [[84.0, GUIDED, SCRIPTING]], touchdown_s=None, disarmed_s=None)["kind"], "baseline")
+
     def test_a_failsafe_or_no_change_is_a_baseline_run_and_no_scripts_is_always_baseline(self):
         failsafe = self.who(self.START + [[70.0, LAND, EKF_FAILSAFE]])
         self.assertEqual(failsafe["kind"], "baseline")

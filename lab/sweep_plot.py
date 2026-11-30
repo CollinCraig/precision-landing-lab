@@ -256,9 +256,10 @@ def _apply_rules(folder, record):
         refused = _lua_label_refused(record) if kind == "lua" else None
         if refused:
             kind, detail, source = "unattributed", f"Lua label of the record refused: {refused}", "record, Lua label refused"
-        exposure, weak = _fault_claim(record)
+        exposure, weak = _fault_claim(folder, record)
         record["shown"] = {"kind": kind, "exposure": exposure, "source": source, "detail": detail,
-                           "lua_refused": bool(refused), "duration_refused": weak}
+                           "lua_refused": bool(refused), "duration_refused": weak == "refused",
+                           "duration_replaced": weak == "replaced"}
     else:
         scripts, fault = bool(controller["scripts_supplied"]), record["conditions"]["fault"]
         timeline, actions = record.get("timeline_sim_s"), record.get("fault_actions")
@@ -281,6 +282,7 @@ def _apply_rules(folder, record):
                            else "format 2 record, no vehicle log"}
     record["shown"].setdefault("lua_refused", False)
     record["shown"].setdefault("duration_refused", False)
+    record["shown"].setdefault("duration_replaced", False)
 
 
 def _lua_label_refused(record):
@@ -310,25 +312,43 @@ def _lua_label_refused(record):
     return None
 
 
-def _fault_claim(record):
-    """The fault exposure of a format 3 record that the plotter may show, and whether a claim was refused (B3).
+def _fault_claim(folder, record):
+    """The fault exposure of a format 3 record that the plotter may show, and what became of the claim
+    in the record (B3): False (kept), "replaced" or "refused".
 
-    A measured duration, a duration to the end of the flight and `complete` need the vehicle log. A
-    record that makes such a claim without naming its vehicle log, or from replies, gets the result of
-    the current rule with no log instead: a bound from its request times, or unknown."""
+    When the vehicle log that the record names is in the run folder (same SHA-256), the current rule is
+    applied to the PARM records of that log, and its result is shown, never the duration in the record:
+    a record written under an earlier rule can hold a duration that its own log contradicts. "replaced"
+    says that the status, the seconds or `complete` of the record differ from the result of the log.
+
+    Without that log, a measured duration, a duration to the end of the flight and `complete` need the
+    vehicle log as their basis in the record. A record that makes such a claim without naming its
+    vehicle log, or from replies, gets the result of the current rule with no log instead: a bound from
+    its request times, or unknown. That is "refused"."""
     exposure, fault = record["fault_exposure"], record["conditions"]["fault"]
     duration = exposure.get("duration") or {}
-    if fault["kind"] == "none" or not (duration.get("status") in ("measured", "until_flight_end") or exposure.get("complete")):
-        return exposure, False
-    by_log = duration["basis"] == "vehicle_log" if "basis" in duration else exposure.get("evidence") == "vehicle_log"
-    if by_log and (record.get("vehicle_log") or {}).get("sha256"):
+    if fault["kind"] == "none":
         return exposure, False
     actions, timeline = record.get("fault_actions"), record.get("timeline_sim_s")
+    named = (record.get("vehicle_log") or {}).get("sha256")
+    if named and actions is not None and timeline is not None:
+        log = vehicle_log.evidence(folder / record["run_id"])
+        if log["params"] is not None and log["sha256"] == named:
+            again = sweep_flight.exposure(fault, actions, sweep_flight.flight_end(timeline), log["params"])
+            same = (again["duration"]["status"] == duration.get("status")
+                    and again["duration"]["seconds"] == duration.get("seconds")
+                    and bool(again["complete"]) == bool(exposure.get("complete")))
+            return again, False if same else "replaced"
+    if not (duration.get("status") in ("measured", "until_flight_end") or exposure.get("complete")):
+        return exposure, False
+    by_log = duration["basis"] == "vehicle_log" if "basis" in duration else exposure.get("evidence") == "vehicle_log"
+    if by_log and named:
+        return exposure, False
     if actions is None or timeline is None:
         return dict(exposure, complete=False, evidence="replies", on_s=None, off_s=None,
                     duration={"status": "unknown", "basis": None, "seconds": None, "at_least_s": None,
-                              "at_most_s": None, "assigned_s": fault.get("duration_s")}), True
-    return sweep_flight.exposure(fault, actions, sweep_flight.flight_end(timeline), None), True
+                              "at_most_s": None, "assigned_s": fault.get("duration_s")}), "refused"
+    return sweep_flight.exposure(fault, actions, sweep_flight.flight_end(timeline), None), "refused"
 
 
 def _evidence(folder, records):
@@ -416,6 +436,7 @@ def statistics(records, context=None):
             "abort_overlap": {"aborts": len(aborts), "ekf_failsafe": ekf, "other_failsafe": len(texts) - ekf},
             "lua_refused": sorted(r["run_id"] for r in records if r["shown"]["lua_refused"]),
             "duration_refused": sorted(r["run_id"] for r in records if r["shown"]["duration_refused"]),
+            "duration_replaced": sorted(r["run_id"] for r in records if r["shown"]["duration_replaced"]),
             "attribution": attribution,
             "attribution_sources": sorted({r["shown"]["source"] for r in records}),
             # A format 2 class was decided under the earlier rule. A run that the vehicle log now gives to
@@ -564,6 +585,10 @@ def write_tables(records, stats, out):
             lines += ["", f"**The fault duration of {len(stats['duration_refused'])} records was refused.** These records "
                       "claim a measured or whole duration without vehicle log evidence. They are shown with a bound "
                       "from their request times: " + ", ".join(stats["duration_refused"]) + "."]
+        if stats["duration_replaced"]:
+            lines += ["", f"**The fault duration of {len(stats['duration_replaced'])} records was replaced.** The vehicle "
+                      "log in the run folder gives another duration than these records hold. The duration from the log "
+                      "is shown: " + ", ".join(stats["duration_replaced"]) + "."]
     else:
         lines += ["", "These are format 1 records. The columns show the fault that each seed assigned. Format 1 cannot "
                   "prove that each switch-on request got its own reply, so the columns do not claim an injection."]
