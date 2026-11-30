@@ -2,7 +2,7 @@
 
 One command flies 100 seeded runs in SITL, each with its own wind and, in most runs, one simulated sensor fault. A second command turns the results into a touchdown dispersion plot, a failure taxonomy and a table. The point is to measure a landing controller at scale. Numbered steps follow ASD-STE100 (D-047); the rest is plain English.
 
-**What it measures today.** Collin has not written his landing controller yet. Until he has, the sweep flies the **baseline**: ArduPilot's own AUTO mission (takeoff to 10 m, hold 3 s, LAND at the pad). Every record, table and plot title says "baseline" and "not the owner's controller". The platform holds no landing logic of its own: `lab/sweep_flight.py` uploads that mission, arms, switches faults on and off, and observes.
+**What it measures.** Without `--lua`, the sweep flies the **baseline**: ArduPilot's own AUTO mission (takeoff to 10 m, hold 3 s, LAND at the pad). Every record, table and plot title says "baseline" and "not the owner's controller". The platform holds no landing logic of its own: `lab/sweep_flight.py` uploads that mission, arms, switches faults on and off, and observes.
 
 **What it is not.** The suite `dev-sweep-v1` is a platform development suite. It is not the evaluation seed set and not a held-out set; Collin designs those (M4, plan v2 section 7). On WSL every run is an equipment check, never M1 evidence (D-046).
 
@@ -249,4 +249,4 @@ These conventions are proposals (D-050, D-052). `lua/landing/README.md` and `doc
 - A full sweep keeps about 500 MB of dataflash logs. They are the evidence for the controller attribution and for the fault times, so move an old sweep folder away as a whole, with its logs.
 - The record stores the SHA-256 of the vehicle log. Nothing signs the log: the hash shows a later change, it does not prove where the log came from.
 - A fault duration is the time with the whole fault on. For the two faults with two parameters it runs from the later switch-on to the earlier switch-off.
-- The four blockers of the last Build 2 review (B2, B3, B5 and B6) were fixed after the merge, each with a regression test. Those fixes had no outside review when this page was written.
+- The four blockers of the last Build 2 review (B2, B3, B5 and B6) are fixed, each with a regression test. Codex reviewed the fixes in four rounds, and they were merged in PR #3 (merge commit `1aaad667`). The fix of the last round was not reviewed again.

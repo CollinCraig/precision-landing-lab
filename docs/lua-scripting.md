@@ -1,6 +1,6 @@
 # Lua scripting in SITL
 
-ArduPilot can run Lua scripts inside the autopilot. Collin's landing controller will be such a script, written by hand (`lua/landing/README.md`). This page covers the platform side: how the launcher switches scripting on, a test card that proves a script loads and runs, and how to run your own script. Numbered steps follow ASD-STE100 (D-047); the rest is plain English.
+ArduPilot can run Lua scripts inside the autopilot. Collin's landing controller is such a script, written by hand, in its own repository ([landing-pilot](https://github.com/CollinCraig/landing-pilot)). This page covers the platform side: how the launcher switches scripting on, a test card that proves a script loads and runs, and how to run your own script. Numbered steps follow ASD-STE100 (D-047); the rest is plain English.
 
 ## What the launcher does
 
