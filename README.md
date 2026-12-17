@@ -4,7 +4,7 @@ A simulator test harness for copter landing controllers on ArduPilot. It starts 
 
 The controller under test is not in this repository. Collin Craig built it in its own repository: [landing-pilot](https://github.com/CollinCraig/landing-pilot) (`lua/prec_land_fsm.lua`, a Lua script that runs inside the autopilot). AI coding agents built this harness under his direction.
 
-Everything here is simulation. There is no hardware, and no camera or marker detection yet: the controller is given the pad position from simulator truth.
+It runs entirely in ArduPilot SITL. The controller gets the pad position from simulator truth rather than a camera or marker detector.
 
 ## Commands
 
