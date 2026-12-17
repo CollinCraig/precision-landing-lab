@@ -2,7 +2,7 @@
 
 A simulator test harness for copter landing controllers on ArduPilot. It starts ArduPilot Copter SITL, flies a seeded sweep of 100 landings with wind and sensor faults, scores every run against simulator truth and the vehicle's own log, and makes a dispersion plot, a failure taxonomy and a table.
 
-The controller under test is not in this repository. Collin Craig wrote it by hand and it lives in its own repository: [landing-pilot](https://github.com/CollinCraig/landing-pilot) (`lua/prec_land_fsm.lua`, a Lua script that runs inside the autopilot). AI coding agents built this harness under his direction.
+The controller under test is not in this repository. Collin Craig built it in its own repository: [landing-pilot](https://github.com/CollinCraig/landing-pilot) (`lua/prec_land_fsm.lua`, a Lua script that runs inside the autopilot). AI coding agents built this harness under his direction.
 
 Everything here is simulation. There is no hardware, and no camera or marker detection yet: the controller is given the pad position from simulator truth.
 
@@ -76,7 +76,7 @@ This repository is the **platform**. A team of AI agents (Claude and Codex model
 
 One caveat about older history: until 2026-11-11 (decision D-036), agent commits went out under Collin's name, so some of his commits from before that date contain agent-written changes. Since then, agents commit only under an agent identity.
 
-Collin's own code is the landing controller, `lua/prec_land_fsm.lua` in [landing-pilot](https://github.com/CollinCraig/landing-pilot) (commit `63808af`, SHA-256 `d6aad1efa4082854c13b78ddd6f372e1826228b8ace92ba83319ef7e84f4e062`). He wrote it by hand. It is a state machine with abort guards that uses a supplied pad position. This repository holds no landing logic. A frame chain, an estimator and pad detection are not written yet.
+Collin's own code is the landing controller, `lua/prec_land_fsm.lua` in [landing-pilot](https://github.com/CollinCraig/landing-pilot) (commit `63808af`, SHA-256 `d6aad1efa4082854c13b78ddd6f372e1826228b8ace92ba83319ef7e84f4e062`). It is a state machine with abort guards that uses a supplied pad position. This repository holds no landing logic. A frame chain, an estimator and pad detection are not written yet.
 
 ## Architecture
 
