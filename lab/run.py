@@ -12,6 +12,7 @@ import selectors
 import signal
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -74,37 +75,62 @@ def run(root, metadata, command, *, endpoint="udpin:127.0.0.1:14550",
     process is None until launched. Raise RunFailure to refuse/abort. Factory
     and transport methods must be nonblocking. The timeout covers setup and
     mission work; cleanup has an additional bounded termination grace.
+    In the main thread SIGINT and SIGTERM end the run as `interrupted`. The handler
+    only records the first signal: the run stops at its next checkpoint, and no
+    further signal can interrupt the cleanup or the evidence.
     `env` adds variables to the child environment (see lab.pilot_api.pilot_command).
     """
     if not math.isfinite(timeout) or not 0 < timeout <= 86400:
         raise ValueError("timeout must be finite, in (0,86400]")
     if guard is None and factory is open_link:
         guard = WallPowerGuard()
-    evidence = Evidence(root, metadata)
+    stop_signal = None  # the first SIGINT or SIGTERM; the handler only records it, it never raises
+    previous_handlers = {}
+
+    def interrupted(signum, frame):
+        nonlocal stop_signal
+        if stop_signal is None:
+            stop_signal = signum
+
+    def restore_handlers():
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+
+    # signal.signal is only available from the main thread. Embedders in
+    # other threads retain their own signal handling and can use guard.
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous_handlers[sig] = signal.signal(sig, interrupted)
+    try:
+        evidence = Evidence(root, metadata)
+    except BaseException:
+        restore_handlers()
+        raise
     transport = process = selector = None
     failure = None
     deadline = time.monotonic() + timeout
     if isinstance(guard, _power.WallPowerGuard):
         guard.deadline = deadline  # an admission wait never passes the run budget
-    previous_handlers = {}
-    launching = False
-    pending_signal = None
+        if previous_handlers:
+            cancel = guard.cancel  # a recorded signal ends an admission wait, as in lab.supervise
+            guard.cancel = lambda: stop_signal is not None or (cancel is not None and cancel())
+
+    def check_signal():
+        if stop_signal is not None:
+            raise RunFailure("interrupted", f"Received signal {stop_signal}")
 
     def checkpoint(phase="poll"):
+        check_signal()
         if guard is not None:
-            guard(phase, process)
+            try:
+                guard(phase, process)
+            finally:
+                check_signal()  # a signal ended the admission wait: report the signal, not the power
         stderr_path = evidence.path / "mission.stderr"
         if stderr_path.exists() and stderr_path.stat().st_size > 1048576:
             raise RunFailure("mission_exception", "Mission stderr exceeded 1 MiB (polled limit)")
         if time.monotonic() >= deadline:
             raise RunFailure("timeout", "Runner wall-time limit reached")
-
-    def interrupted(signum, frame):
-        nonlocal pending_signal
-        if launching:
-            pending_signal = signum
-            return
-        raise RunFailure("interrupted", f"Received signal {signum}")
 
     def reply(value):
         payload = json.dumps(value, allow_nan=False).encode() + b"\n"
@@ -117,12 +143,6 @@ def run(root, metadata, command, *, endpoint="udpin:127.0.0.1:14550",
             raise RunFailure("mission_exception", f"Child protocol input unavailable: {exc}") from exc
 
     try:
-        # signal.signal is only available from the main thread. Embedders in
-        # other threads retain their own signal handling and can use guard.
-        import threading
-        if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                previous_handlers[sig] = signal.signal(sig, interrupted)
         # Outside the strict manifest schema, preserve invocation provenance
         # even when connection setup or child launch fails.
         with (evidence.path / "invocation.json").open("x", encoding="utf-8") as stream:
@@ -139,15 +159,11 @@ def run(root, metadata, command, *, endpoint="udpin:127.0.0.1:14550",
         checkpoint("before_launch")
         with (evidence.path / "mission.stderr").open("xb") as stderr:
             try:
-                launching = True
-                try:
-                    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                               stderr=stderr, start_new_session=True, bufsize=0,
-                                               env=None if env is None else {**os.environ, **env})
-                finally:
-                    launching = False
-                if pending_signal is not None:
-                    raise RunFailure("interrupted", f"Received signal {pending_signal} during launch")
+                process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=stderr, start_new_session=True, bufsize=0,
+                                           env=None if env is None else {**os.environ, **env})
+                if stop_signal is not None:
+                    raise RunFailure("interrupted", f"Received signal {stop_signal} during launch")
             except RunFailure:
                 raise
             except Exception as exc:
@@ -227,7 +243,9 @@ def run(root, metadata, command, *, endpoint="udpin:127.0.0.1:14550",
                     if buffer:
                         raise RunFailure("mission_exception", "Unterminated child protocol line")
                     if status != 0:
-                        raise RunFailure("mission_exception", f"Mission process exited {status}")
+                        reported = outcome[1] if outcome is not None else None
+                        reported = "" if reported is None else f" after it reported {reported.code}: {reported.detail}"
+                        raise RunFailure("mission_exception", f"Mission process exited {status}{reported}")
                     if outcome is None:
                         raise RunFailure("mission_exception", "Mission exited without outcome")
                     failure = outcome[1]
@@ -239,9 +257,9 @@ def run(root, metadata, command, *, endpoint="udpin:127.0.0.1:14550",
     except Exception as exc:
         failure = RunFailure("runner_error", f"{type(exc).__name__}: {exc}")
     finally:
-        # Ignore repeated termination signals while publishing the evidence.
-        for sig in previous_handlers:
-            signal.signal(sig, signal.SIG_IGN)
+        # The handlers stay installed (they only record), so no signal can interrupt this.
+        if failure is None and stop_signal is not None:  # after the last checkpoint: never a success
+            failure = RunFailure("interrupted", f"Received signal {stop_signal}")
         try:
             if process is not None:
                 try:
@@ -271,8 +289,7 @@ def run(root, metadata, command, *, endpoint="udpin:127.0.0.1:14550",
                     failure = failure or RunFailure("runner_error", f"Transport close: {exc}")
             result = evidence.finish(failure)
         finally:
-            for sig, handler in previous_handlers.items():
-                signal.signal(sig, handler)
+            restore_handlers()
     return evidence.path, result
 
 

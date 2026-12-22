@@ -2,7 +2,7 @@
 
 Transport contract: recv_match(blocking=False), write(bytes), close(). Received
 messages expose get_msgbuf(). Factories must return promptly; no factory may
-wait for telemetry. pymavlink is imported only by open_link().
+wait for telemetry. pymavlink is imported only when open_link() opens a link.
 """
 import json
 import copy
@@ -259,6 +259,13 @@ def open_link(endpoint):
     # TCP connect in pymavlink can retry indefinitely; UDP is the bounded M1 path.
     if endpoint.startswith("tcp:"):
         raise RunFailure("connection_failed", "Use local UDP for bounded M1 connection setup")
+    port = int(endpoint.rsplit(":", 1)[1])
+    if not 1 <= port <= 65535:
+        raise RunFailure("connection_failed", f"Endpoint port must be 1..65535, not {port}")
+    if endpoint.startswith("udpin:"):
+        # pymavlink's own udpin sets SO_REUSEADDR, so two runners could share one port.
+        from .endpoint import open_exclusive  # here, not at the top: lab.endpoint imports this module
+        return open_exclusive(port)
     try:
         from pymavlink import mavutil
         return mavutil.mavlink_connection(endpoint, source_system=255, source_component=190)

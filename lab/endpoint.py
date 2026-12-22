@@ -184,7 +184,7 @@ def bind_exclusive(port):
     except OSError as exc:
         sock.close()
         raise RunFailure("connection_failed", f"UDP port {port} on 127.0.0.1 is in use ({exc.strerror}). "
-                                              "Nothing was read from it. Use --port with a free port") from exc
+                                              "Nothing was read from it. Use another port (--port, or --endpoint of lab.run)") from exc
     return sock
 
 

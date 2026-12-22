@@ -54,9 +54,13 @@ another. No request IDs or concurrent requests are supported. Exact keys:
   no reply. Failure uses false and the accepted `{code,detail}` reason object.
   Then close stdout and exit zero. A nonzero exit, extra protocol content,
   missing outcome, or failure to exit before timeout overrides claimed success.
+  When the child reported a failure and then exits nonzero, the run is a
+  `mission_exception` whose detail names the exit status and the reported failure.
 
 The child launcher (`lab/mission_child.py`) keeps this protocol on a private copy of
 stdout and points `sys.stdout` to stderr, so a stray `print()` cannot break the protocol.
+An exception in the pilot's `run()` becomes a `mission_exception` outcome. An exception after
+the outcome makes the launcher exit nonzero, so the runner rejects the outcome.
 
 Telemetry is pulled by receive requests, not a background thread. This is a
 filtered receive trace, not proof of continuous coverage. There is no implicit
@@ -72,8 +76,12 @@ remain. Other traffic and non-1/1 traffic are filtered without rewriting packets
 needs `recv_match(blocking=False)` returning None or an object with
 `get_msgbuf() -> bytes`, `write(bytes)`, and `close()`. These methods and the
 factory **must return promptly**; injected Python code is not forcibly timed
-out. The lazy pymavlink default supports only explicit 127.0.0.1 UDP endpoints;
-TCP retry behavior is deliberately excluded. No dependency is installed.
+out. The lazy pymavlink default supports only explicit 127.0.0.1 UDP endpoints
+with a port from 1 to 65535; TCP retry behavior is deliberately excluded. No
+dependency is installed. For `udpin` it binds the port exclusively
+(`lab.endpoint.open_exclusive`): a run fails with `connection_failed` when any other
+socket has the port, for example a second runner or MAVProxy, and no later socket
+can share it.
 
 The default live path and CLI use `WallPowerGuard` from `lab.power`.
 On native Linux the guard reads `/sys/class/power_supply` at each checkpoint.
@@ -145,6 +153,11 @@ group TERM then KILL and reaps the leader, including after leader exit. Children
 must not daemonize or escape their group. This is cleanup isolation, not a
 security sandbox. SIGINT/SIGTERM finalize interrupted evidence from the main
 thread; other-thread embedders provide cancellation through the guard callback.
+The signal handler only records the first signal. The runner reads it at every
+checkpoint and once more before it accepts an outcome, and it ends a power
+admission wait. A factory or transport call is not cut short: the signal counts
+when that call returns. The handlers stay installed until the child is stopped and
+the evidence is written, so further signals cannot interrupt the cleanup.
 
 ## Review clarifications
 

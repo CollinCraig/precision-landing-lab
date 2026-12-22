@@ -77,6 +77,7 @@ python -m lab.run --pilot <folder> --profile sitl --runs <dir> --run-id <id> --s
 
 - The child process keeps the protocol on a private copy of stdout. `print()` goes to stderr, so it cannot damage the protocol (review A-04).
 - An exception prints its full traceback to `mission.stderr`. The failure detail names the file and the line.
+- An exception after `ap.succeed()` or `ap.fail()` also fails the run (`mission_exception`). The child exits with a nonzero status, and the runner then rejects a reported success. A failure that was reported first stays in the failure detail. The traceback is in `mission.stderr`.
 - `scripts/learn step N` keeps the last run in `local/last-run/` of the pilot folder. A failed test prints the end of `mission.stderr`.
 - Before the first telemetry, the runner renames a failure to `runner_error` and keeps the old code in the detail. The test messages explain this.
 - COMMAND_ACK, STATUSTEXT, SYS_STATUS, GPS_RAW_INT and EKF_STATUS_REPORT reach the mission. The runner writes them to `aux.tlog` in the run folder.

@@ -208,6 +208,19 @@ class RunnerPilotTests(unittest.TestCase):
         self.assertIn("KeyError: 'oops'", stderr)
         self.assertIn("mission.py:4", result["failure_reason"]["detail"])
 
+    def test_exception_after_the_outcome_is_never_a_success(self):
+        for report, kept in (("ap.succeed()", ""), ("ap.fail('timeout', 'READY: too slow')", "timeout: READY: too slow")):
+            with self.subTest(report=report):
+                path = self.pilot("def run(ap, budgets):\n    ap.receive('HEARTBEAT', 1)\n"
+                                  f"    ap.receive('GLOBAL_POSITION_INT', 1)\n    {report}\n    raise KeyError('late')\n")
+                _, result, stderr, _, _ = self.run_pilot(path)
+                self.assertFalse(result["success"])
+                self.assertEqual(result["failure_reason"]["code"], "mission_exception")
+                self.assertIn("exited 1", result["failure_reason"]["detail"])
+                self.assertIn(kept, result["failure_reason"]["detail"])
+                self.assertIn("KeyError: 'late'", stderr)
+                self.assertEqual(stderr.count("Traceback (most recent call last)"), 1)
+
     def test_bad_pilot_folders_are_rejected(self):
         with tempfile.TemporaryDirectory() as empty:
             with self.assertRaises(ValueError):

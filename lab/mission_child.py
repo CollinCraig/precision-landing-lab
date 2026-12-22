@@ -16,6 +16,8 @@ from lab.mission_io import MissionClient
 def main(argv=None, *, protect_stdout=False):
     """Call the pilot's run(ap, budgets). Report an exception as a failed outcome.
 
+    An exception after the outcome cannot change what the pilot reported. It is raised again,
+    so the process exits nonzero and the runner rejects the outcome.
     With `protect_stdout`, the protocol keeps a private copy of the real stdout.
     Then `print()` in the pilot's code goes to stderr and cannot damage the protocol.
     """
@@ -39,11 +41,12 @@ def main(argv=None, *, protect_stdout=False):
         if not client.finished:
             client.outcome(False, "mission_exception", "run() returned without ap.succeed() or ap.fail()")
     except Exception as error:
+        if client.finished:
+            raise  # Python prints the traceback to mission.stderr and exits 1
         traceback.print_exc()  # the full traceback goes to mission.stderr
         frames = traceback.extract_tb(error.__traceback__)
         where = f" at {Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else ""
-        if not client.finished:
-            client.outcome(False, "mission_exception", f"{type(error).__name__}: {error}{where}")
+        client.outcome(False, "mission_exception", f"{type(error).__name__}: {error}{where}")
 
 
 if __name__ == "__main__":

@@ -16,8 +16,11 @@ import time
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # tests import test_runner by name
 from lab import endpoint
-from lab.link import RunFailure
+from lab.link import RunFailure, open_link
+from lab.run import run
+from test_runner import RECEIVE_TWO, SUCCESS, metadata, packet
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRANT = """
@@ -214,6 +217,52 @@ class ReservationTests(unittest.TestCase):
         link.mav.heartbeat_send(6, 8, 0, 0, 0)  # the reply goes to the sender's address, as with udpin
         sender.settimeout(2)
         self.assertGreater(len(sender.recv(64)), 8)
+
+    def test_the_runner_link_refuses_a_port_that_another_socket_has(self):
+        incumbent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(incumbent.close)
+        incumbent.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as pymavlink's own udpin does
+        incumbent.bind(("127.0.0.1", self.port))
+        with self.assertRaisesRegex(RunFailure, "is in use") as caught:
+            open_link(f"udpin:127.0.0.1:{self.port}")
+        self.assertEqual(caught.exception.code, "connection_failed")
+
+    @unittest.skipUnless(importlib.util.find_spec("pymavlink"), "needs pymavlink")
+    def test_two_runners_never_share_one_port(self):
+        """The second runner joined the port of the first, and the kernel gave one of them all the telemetry."""
+        child = [sys.executable, "-u", "-c", RECEIVE_TWO + SUCCESS]
+        name = f"udpin:127.0.0.1:{self.port}"
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sender.close)
+        second = []
+
+        def guard(phase, process):
+            if phase == "before_launch":  # the first runner has its link
+                second.append(run(root, metadata("second"), child, endpoint=name, timeout=5,
+                                  guard=lambda phase, process: None)[1])
+                for data in (packet(0), packet(33)):
+                    sender.sendto(data, ("127.0.0.1", self.port))
+        with tempfile.TemporaryDirectory() as root:
+            _, first = run(root, metadata("first"), child, endpoint=name, timeout=10, guard=guard)
+        self.assertEqual(second[0]["failure_reason"]["code"], "connection_failed")
+        self.assertIn("is in use", second[0]["failure_reason"]["detail"])
+        self.assertTrue(first["success"], first)
+
+    def test_the_runner_link_refuses_impossible_ports(self):
+        for scheme in ("udpin", "udpout"):
+            for port in (0, 65536, 99999):
+                with self.subTest(scheme=scheme, port=port), \
+                        self.assertRaisesRegex(RunFailure, r"port must be 1\.\.65535") as caught:
+                    open_link(f"{scheme}:127.0.0.1:{port}").close()
+                self.assertEqual(caught.exception.code, "connection_failed")
+
+    def test_the_runner_link_keeps_udpout_as_it_was(self):
+        mavutil = mock.Mock()
+        with mock.patch.dict(sys.modules, {"pymavlink": mock.Mock(mavutil=mavutil)}):
+            link = open_link(f"udpout:127.0.0.1:{self.port}")
+        self.assertIs(link, mavutil.mavlink_connection.return_value)
+        mavutil.mavlink_connection.assert_called_once_with(f"udpout:127.0.0.1:{self.port}",
+                                                           source_system=255, source_component=190)
 
     def test_bad_ports_are_refused(self):
         for port in (80, 70000, "14720", 14720.0):

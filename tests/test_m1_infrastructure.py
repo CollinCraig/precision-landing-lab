@@ -164,6 +164,18 @@ client.outcome(True)
         self.assertFalse(outcome["success"])
         self.assertEqual(outcome["failure_reason"]["code"], "mission_exception")
 
+    def test_an_exception_after_the_outcome_makes_the_child_exit_nonzero(self):
+        """The traceback was printed, but the exit status was 0 and the reported success stood."""
+        for ending, status in (("raise KeyError('late')", 1), ("raise SystemExit(3)", 3), ("raise SystemExit(0)", 0)):
+            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as folder:
+                (Path(folder) / "mission.py").write_text(
+                    f"PLATFORM_INTERFACE = 1\ndef run(ap, budgets):\n    ap.succeed()\n    {ending}\n")
+                done = subprocess.run([sys.executable, "-m", "lab.mission_child", "--pilot", folder, "--profile", "fake"],
+                                      cwd=REPO, input='{"protocol":"m1-child-v1"}\n', capture_output=True, text=True)
+                self.assertEqual(done.returncode, status, done.stderr)
+                self.assertEqual([json.loads(line)["success"] for line in done.stdout.splitlines()], [True])
+                self.assertEqual(done.stderr.count("Traceback (most recent call last)"), int(status == 1))
+
     def test_launcher_rejects_invalid_profile(self):
         client, writer = ClientTests().client()
         with patch("lab.mission_child.MissionClient", return_value=client), \

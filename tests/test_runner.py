@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from lab.link import Connection, Evidence, RunFailure, packet_info
-from lab.run import run, _json, main
+from lab.run import child_status, main, run, stop_child, _json
 from lab.power import ACState, WallPowerGuard
 
 
@@ -138,6 +138,14 @@ class RunnerTests(unittest.TestCase):
         _, result = self.execute(child, [packet(0), packet(33)])
         self.assertEqual(result["failure_reason"]["code"], "readiness_failed")
 
+    def test_child_nonzero_keeps_the_reported_failure_in_the_detail(self):
+        child = RECEIVE_TWO + ('print(\'{"op":"outcome","success":false,"failure_reason":{"code":"readiness_failed",'
+                               '"detail":"synthetic refusal"}}\',flush=True)\nraise SystemExit(3)')
+        _, result = self.execute(child, [packet(0), packet(33)])
+        self.assertEqual(result["failure_reason"]["code"], "mission_exception")
+        self.assertIn("exited 3", result["failure_reason"]["detail"])
+        self.assertIn("readiness_failed: synthetic refusal", result["failure_reason"]["detail"])
+
     def test_timeout_inside_receive(self):
         child = 'import sys; sys.stdin.readline(); print(\'{"op":"receive","type":null,"timeout":5}\',flush=True); sys.stdin.readline()'
         start = time.monotonic()
@@ -182,6 +190,118 @@ class RunnerTests(unittest.TestCase):
             if process:
                 os.kill(os.getpid(), signal.SIGTERM)
         _, result = self.execute("import time; time.sleep(30)", guard=guard)
+        self.assertEqual(result["failure_reason"]["code"], "interrupted")
+
+    def quiet_signals(self):
+        """Keep a stray test signal from ending the test process outside run()."""
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, sig, signal.signal(sig, lambda signum, frame: None))
+
+    def test_a_second_signal_during_cleanup_cannot_skip_it(self):
+        """The handler raised: a second signal at the start of the cleanup left the child running and wrote
+        no result.json. Here SIGTERM stops the run, then a signal comes at each cleanup step: before each
+        signal-handler change, at the start of the child stop and right after it."""
+        self.quiet_signals()
+        before = [signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)]
+        processes, stops = [], []
+        real_signal = signal.signal
+
+        def guard(phase, process):
+            if process is not None:
+                processes.append(process)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        def storm_signal(sig, handler):
+            if processes:
+                os.kill(os.getpid(), signal.SIGINT)
+            return real_signal(sig, handler)
+
+        def storm_stop(process):
+            stops.append(process)
+            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), signal.SIGTERM)
+            stop_child(process)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        def kill_leftover():
+            if processes and processes[0].poll() is None:
+                processes[0].kill()  # only the stand-in child of this test
+                processes[0].wait()
+        self.addCleanup(kill_leftover)
+        with patch("lab.run.signal.signal", side_effect=storm_signal), \
+                patch("lab.run.stop_child", side_effect=storm_stop):
+            path, result = self.execute("import time; time.sleep(30)", guard=guard)
+        self.assertEqual(result["failure_reason"],
+                         {"code": "interrupted", "detail": f"Received signal {int(signal.SIGTERM)}"})
+        self.assertTrue((path / "result.json").is_file())
+        self.assertEqual(stops, processes)
+        self.assertIsNotNone(processes[0].returncode)  # stopped and reaped
+        self.assertEqual([signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)], before)
+
+    def test_a_signal_after_the_last_checkpoint_is_never_a_success(self):
+        self.quiet_signals()
+
+        def status(process):
+            value = child_status(process)
+            if value is not None:  # the child ended: only the acceptance of its outcome is left
+                os.kill(os.getpid(), signal.SIGTERM)
+            return value
+        with patch("lab.run.child_status", side_effect=status):
+            _, result = self.execute(RECEIVE_TWO + SUCCESS, [packet(0), packet(33)])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["failure_reason"]["code"], "interrupted")
+
+    def test_a_signal_ends_an_admission_wait_and_is_the_reported_reason(self):
+        """The guard caught the exception of the old handler and reported ac_unavailable."""
+        self.quiet_signals()
+
+        class Source:
+            def __call__(self):
+                return ACState.ONLINE
+
+            def admit(self, timeout, cancel=None):
+                os.kill(os.getpid(), signal.SIGINT)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if cancel is not None and cancel():
+                        return ACState.UNKNOWN
+                    time.sleep(0.01)
+                return ACState.ONLINE
+        opened = []
+        start = time.monotonic()
+        _, result = run(self.root, metadata(), ["unused"], factory=opened.append, guard=WallPowerGuard(Source()),
+                        timeout=10)
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual(opened, [])
+        self.assertEqual(result["failure_reason"],
+                         {"code": "interrupted", "detail": f"Received signal {int(signal.SIGINT)}"})
+
+    def test_a_signal_while_the_transport_opens_closes_it_and_launches_nothing(self):
+        """The old handler raised inside the factory, so an opened transport was lost and stayed open."""
+        self.quiet_signals()
+        fake = Fake()
+
+        def factory(endpoint):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return fake
+        with patch("lab.run.subprocess.Popen") as launch:
+            _, result = run(self.root, metadata(), ["unused"], factory=factory)
+        launch.assert_not_called()
+        self.assertTrue(fake.closed)
+        self.assertEqual(result["failure_reason"]["code"], "interrupted")
+
+    def test_a_signal_ends_a_receive_wait_promptly(self):
+        self.quiet_signals()
+
+        class InterruptedFake(Fake):
+            def recv_match(self, blocking=False):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return None
+        child = 'import sys; sys.stdin.readline(); print(\'{"op":"receive","type":null,"timeout":5}\',flush=True); sys.stdin.readline()'
+        start = time.monotonic()
+        _, result = run(self.root, metadata(), [sys.executable, "-u", "-c", child],
+                        factory=lambda _: InterruptedFake(), timeout=10)
+        self.assertLess(time.monotonic() - start, 3)
         self.assertEqual(result["failure_reason"]["code"], "interrupted")
 
     def test_protocol_errors(self):
