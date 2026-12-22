@@ -69,7 +69,7 @@ the `vertiport.parapet` values for the host building.
 | Field | Meaning |
 |---|---|
 | `building` | The `id` of the host building. |
-| `pad` | `{x, y, z, yaw_deg}`: the pad centre. `z` is the deck top and must equal host `height + deck_height`. `yaw_deg` turns the pad markings; keep `0` (approach from the south). |
+| `pad` | `{x, y, z, yaw_deg}`: the pad centre. `z` is the deck top and must equal host `height + deck_height`. `yaw_deg` turns the pad clockwise, seen from above; keep `0` (approach from the south). |
 | `deck_height` | Height of the elevated deck above the roof (0.9 m, at least 0.8 m makes it "elevated" in FAA EB 105). |
 | `tlof`, `fato`, `safety_area` | Square sizes, nested: 1, 2 and 3 m. |
 | `net_width` | Width of the safety net shelf around the safety area, just below the deck top. |

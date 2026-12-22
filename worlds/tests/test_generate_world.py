@@ -145,11 +145,22 @@ class WorldTests(unittest.TestCase):
         self.assertAlmostEqual(x, pad["x"], delta=TOL)
         self.assertAlmostEqual(y, pad["y"], delta=TOL)
         self.assertAlmostEqual(z, pad["z"], delta=TOL)
-        self.assertAlmostEqual(yaw, math.radians(pad["yaw_deg"]), delta=TOL)
+        self.assertAlmostEqual(yaw, -math.radians(pad["yaw_deg"]), delta=TOL)
         self.assertEqual((roll, pitch), (0, 0))
         # pad z = host roof + deck height
         host = next(b for b in self.city["buildings"] if b["id"] == self.city["vertiport"]["building"])
         self.assertAlmostEqual(pad["z"], host["height"] + self.city["vertiport"]["deck_height"], delta=0.05)
+
+    def test_a_turned_pad_turns_clockwise_as_in_the_viewer(self):
+        """city.json gives yaw_deg clockwise from north. ENU yaw is counter-clockwise, so the sign changes.
+        The committed city has yaw 0, which hides a wrong sign."""
+        city = json.loads(self.raw.decode("utf-8"))
+        city["vertiport"]["pad"]["yaw_deg"] = 30
+        pad = gw.build_world(gw.parse_city(city)).find("world/model[@name='vertiport_pad']")
+        yaw = floats(pad.find("pose").text)[5]
+        north_edge = (-math.sin(yaw), math.cos(yaw))  # where the pad's own north points, as (east, north)
+        self.assertAlmostEqual(north_edge[0], math.sin(math.radians(30)), delta=TOL)
+        self.assertAlmostEqual(north_edge[1], math.cos(math.radians(30)), delta=TOL)
 
     def test_pad_surfaces_and_tag(self):
         v = self.city["vertiport"]

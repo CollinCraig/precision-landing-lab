@@ -441,7 +441,8 @@ def add_vertiport(world, city):
     # --- pad model: its pose is the pad pose (deck top). Everything inside is pad-relative. ---
     m = sub(world, "model", name="vertiport_pad")
     sub(m, "static", "true")
-    sub(m, "pose", vec(pad["x"], pad["y"], pad["z"], 0, 0, math.radians(pad["yaw_deg"])))
+    # yaw_deg is clockwise from north, as in the viewer. A positive ENU yaw is counter-clockwise.
+    sub(m, "pose", vec(pad["x"], pad["y"], pad["z"], 0, 0, -math.radians(pad["yaw_deg"])))
     link = sub(m, "link", name="link")
     sa, fato, tlof, nw = v["safety_area"], v["fato"], v["tlof"], v["net_width"]
     slab = 0.3
