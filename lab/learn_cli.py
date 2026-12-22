@@ -405,23 +405,25 @@ def doctor(pilot):
 
 
 def read_tlog(path):
-    """Yield (timestamp seconds, packet) from a tlog file."""
+    """Yield (timestamp seconds, packet) from a tlog file. A cut-off last record is ignored."""
     data = Path(path).read_bytes()
     i = 0
-    while i + 10 <= len(data):
+    while i + 11 <= len(data):  # the timestamp and the three bytes that give the frame size
         stamp = int.from_bytes(data[i:i + 8], "big") / 1e6
         i += 8
         v2 = data[i] == 0xFD
         if data[i] not in (0xFE, 0xFD):
             raise ValueError("Bad tlog frame")
         size = (10 if v2 else 6) + data[i + 1] + 2 + (13 if v2 and data[i + 2] & 1 else 0)
+        if i + size > len(data):
+            return
         yield stamp, data[i:i + size]
         i += size
 
 
 def udp_packets(endpoint, seconds):
     match = re.fullmatch(r"udpin:127\.0\.0\.1:([0-9]{1,5})", endpoint)
-    if not match:
+    if not match or not 1 <= int(match.group(1)) <= 65535:
         raise ValueError("Use an endpoint like udpin:127.0.0.1:14550")
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", int(match.group(1))))

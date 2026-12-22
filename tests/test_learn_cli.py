@@ -460,6 +460,20 @@ class LearnCliTests(unittest.TestCase):
             self.assertIn("STATUSTEXT severity=6 text='Arming motors'", out)
             self.assertEqual(learn("listen", "--replay", str(log), "--types", "SYS_STATUS")[0], 1)
             self.assertEqual(learn("listen", "--endpoint", "udpin:0.0.0.0:1")[0], 2)
+            for port in ("0", "65536", "99999"):  # no such UDP port: an answer, not a traceback
+                self.assertEqual(learn("listen", "--endpoint", f"udpin:127.0.0.1:{port}")[0], 2, port)
+
+    def test_listen_reads_a_tlog_that_was_cut_off_at_any_byte(self):
+        """A recorder that is stopped mid-write leaves a partial last record. The records before it still print."""
+        first = (1_000_000).to_bytes(8, "big") + bytes.fromhex(REAL["heartbeat"])
+        last = (2_000_000).to_bytes(8, "big") + bytes.fromhex(REAL["ack"])
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "x.tlog"
+            for size in range(len(last)):
+                log.write_bytes(first + last[:size])
+                code, out = learn("listen", "--replay", str(log))
+                self.assertEqual(code, 0, size)
+                self.assertIn("1 lines printed.", out, size)
 
     def test_listen_without_sitl_says_so_and_gives_the_next_action(self):
         with tempfile.TemporaryDirectory() as root:
