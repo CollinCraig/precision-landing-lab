@@ -575,20 +575,36 @@ class SuperviseTests(unittest.TestCase):
             os.waitpid(leader, os.WNOHANG)  # the leader was reaped
 
     def test_burst_of_signals_stops_the_group_once(self):
-        """Two quick SIGTERMs and a SIGINT: the group stops and the first signal sets the status."""
+        """SIGTERM, then another SIGTERM and a SIGINT: the group stops once and the first signal sets the status.
+
+        Python runs the handlers of signals that are pending together in the order of their numbers. So the
+        first SIGTERM goes out in a power poll, and the others only after its handler recorded it."""
         self.quiet_sigterm()
         marker = self.root / "pids.json"
         self.kill_leftovers(marker)
-        timers = [threading.Timer(t, os.kill, (os.getpid(), sig))
-                  for t, sig in ((1.0, signal.SIGTERM), (1.002, signal.SIGTERM), (1.01, signal.SIGINT))]
-        for timer in timers:
-            timer.start()
-            self.addCleanup(timer.cancel)
-        code = supervise(self.stand_in(marker), guard=WallPowerGuard(lambda: ACState.ONLINE), grace=0.2,
-                         out=io.StringIO())
-        for timer in timers:
-            timer.join()
+        recorded, stops = [], []
+
+        def source():
+            if marker.exists() and not recorded:  # the stand-in and its descendant run
+                os.kill(os.getpid(), signal.SIGTERM)
+                deadline = time.monotonic() + 5
+                while not guard.cancel() and time.monotonic() < deadline:  # true once the handler ran
+                    time.sleep(0.001)
+                recorded.append(guard.cancel())
+            return ACState.ONLINE
+
+        def burst_stop(process, grace):
+            stops.append(process.pid)
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGINT)
+            stop_child(process, grace=grace)
+
+        guard = WallPowerGuard(source)
+        with patch("lab.supervise.stop_child", side_effect=burst_stop):
+            code = supervise(self.stand_in(marker), guard=guard, grace=0.2, out=io.StringIO())
+        self.assertEqual(recorded, [True])
         self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertEqual(stops, [json.loads(marker.read_text())[0]])  # one cleanup, of this group
         self.assert_stopped(marker)
 
     def test_signal_during_admission_reports_the_signal(self):
@@ -726,16 +742,18 @@ class PowerTests(unittest.TestCase):
         state = [ACState.ONLINE]
         fake = Fake()
         def receive(blocking=False):
+            if state[0] is not ACState.OFFLINE:
+                lost.append(time.monotonic())  # the start of the child does not count
             state[0] = ACState.OFFLINE
             return None
         fake.recv_match = receive
         child = ('import sys; sys.stdin.readline(); '
                  'print(\'{"op":"receive","type":null,"timeout":5}\',flush=True); '
                  'sys.stdin.readline()')
-        start = time.monotonic()
+        lost = []
         _, result = run(self.root, metadata(), [sys.executable, "-u", "-c", child],
-                        factory=lambda _: fake, guard=WallPowerGuard(lambda: state[0]), timeout=3)
-        self.assertLess(time.monotonic() - start, 2)
+                        factory=lambda _: fake, guard=WallPowerGuard(lambda: state[0]), timeout=10)
+        self.assertLess(time.monotonic() - lost[0], 2)
         self.assertIn("ac_lost", result["failure_reason"]["detail"])
         self.assertIn("AC source is offline", result["failure_reason"]["detail"])
         self.assertTrue(fake.closed)
@@ -757,12 +775,17 @@ class PowerTests(unittest.TestCase):
                     child += ('print(\'{"op":"receive","type":null,"timeout":5}\',flush=True)\n'
                               'sys.stdin.readline()\n')
                 child += 'time.sleep(30)\n'
-                source = lambda: ACState.OFFLINE if marker.exists() and marker.stat().st_size else ACState.ONLINE
+                lost = []  # when the source first said that AC is lost: the start of the two processes does not count
+
+                def source():
+                    if not (marker.exists() and marker.stat().st_size):
+                        return ACState.ONLINE
+                    lost.append(time.monotonic())
+                    return ACState.OFFLINE
                 fake = Fake([packet(0), packet(33)] if telemetry else [])
-                start = time.monotonic()
                 path, result = run(self.root, metadata(str(index)), [sys.executable, "-u", "-c", child],
-                                   factory=lambda _: fake, guard=WallPowerGuard(source), timeout=3)
-                self.assertLess(time.monotonic() - start, 2)
+                                   factory=lambda _: fake, guard=WallPowerGuard(source), timeout=10)
+                self.assertLess(time.monotonic() - lost[0], 2)
                 reason = result["failure_reason"]
                 self.assertEqual(reason["code"], "ac_lost" if telemetry else "runner_error")
                 self.assertIn("AC source is offline at poll", reason["detail"])
