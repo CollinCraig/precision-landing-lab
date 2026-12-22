@@ -200,3 +200,68 @@ for (const [name, load] of Object.entries(LOADERS)) {
     assert.equal(run.store.length, 3);
   });
 }
+
+/* A run_id can repeat (older sweeps), so the other facts in the files must agree too. */
+const START = 1800000000000000;
+const runnerSet = (over) => {
+  const o = Object.assign({ t: [0.5, 1, 2], t0: 'run-start', t0Us: START, records: 25, resRecords: 25, durUs: 2100000, start: START, result: {}, manifest: {} }, over);
+  const viewer = Object.assign(good(), { run_id: 'S1', source: { kind: 'tlog', t0: o.t0, t0_unix_us: o.t0Us, tlog_records: o.records } });
+  viewer.series.t = o.t;
+  const shared = { schema_version: 1, run_id: 'S1', seed: 3, scenario: { name: 'm1-first-flight' }, mode: 'truth' };
+  const set = {
+    'viewer.json': viewer,
+    'result.json': { ...shared, success: true, failure_reason: null, duration_us: o.durUs, tlog_records: o.resRecords, events: [], ...o.result },
+    'manifest.json': { ...shared, started_unix_us: o.start, ...o.manifest },
+  };
+  return Object.fromEntries(Object.entries(set).map(([k, v]) => [k, JSON.stringify(v)]));
+};
+
+for (const [name, load] of Object.entries(LOADERS)) {
+  const loads = async (over, msg) => assert.equal((await load(runnerSet(over))).store.runId, 'S1', msg);
+  const refuses = (over, re) => assert.rejects(load(runnerSet(over)), re);
+
+  test(name + ' refuses a 2-record replay with the 25-record result of the same run_id', async () => {
+    await loads({});
+    await refuses({ records: 2 }, /different runs.*viewer\.json has source\.tlog_records 2, result\.json has tlog_records 25/);
+  });
+
+  test(name + ' compares time zero of the replay with the start of the run', async () => {
+    // run-start: exactly the manifest start
+    await refuses({ t0Us: START + 1 }, /viewer\.json has source\.t0_unix_us 1800000000000001, manifest\.json has started_unix_us 1800000000000000/);
+    // older exports: inside the run
+    for (const t0 of ['first-record', 'first-position']) {
+      await loads({ t0, t0Us: START + 40000 }, t0 + ' shortly after the start');
+      await refuses({ t0, t0Us: START - 1 }, /viewer\.json has source\.t0_unix_us 1799999999999999, manifest\.json has started_unix_us 1800000000000000/);
+      await refuses({ t0, t0Us: START + 3600e6 }, /source\.t0_unix_us 1800003600000000.*started_unix_us 1800000000000000 and result\.json has duration_us 2100000/);
+    }
+  });
+
+  test(name + ' refuses samples after the end of the result, on the clock of the result', async () => {
+    await loads({ t: [0, 1, 2.14] }, 'rounded sample times');
+    await refuses({ t: [0, 1, 30] }, /viewer\.json has samples until 30\.000 s, but result\.json has duration_us 2100000/);
+    // an older export starts 1 s into the run, so its last sample is at 3 s of the run
+    await refuses({ t0: 'first-record', t0Us: START + 1000000 }, /samples until 3\.000 s.*duration_us 2100000/);
+    await loads({ t0: 'first-record', t0Us: START + 1000000, durUs: 3000000 });
+    // a derived result counts from t0, not from the manifest start
+    const derived = { derived: true, success: undefined, seed: undefined, scenario: undefined, mode: undefined };
+    await loads({ t0: 'first-record', t0Us: START + 5000000, durUs: 2000000, result: derived });
+    await refuses({ t0: 'first-record', t0Us: START + 5000000, durUs: 1000000, result: derived }, /samples until 2\.000 s.*duration_us 1000000/);
+  });
+
+  test(name + ' compares seed, scenario and mode of the result and the manifest', async () => {
+    await refuses({ manifest: { seed: 4 } }, /result\.json has seed 3, manifest\.json has seed 4/);
+    await refuses({ manifest: { scenario: { name: 'other' } } }, /result\.json has scenario\.name "m1-first-flight", manifest\.json has scenario\.name "other"/);
+    await refuses({ manifest: { mode: 'camera' } }, /result\.json has mode "truth", manifest\.json has mode "camera"/);
+    await loads({ manifest: { seed: undefined, scenario: undefined, mode: undefined } }, 'a missing field is not checked');
+  });
+
+  test(name + ' loads every bundled sample folder', async () => {
+    const dir = path.join(__dirname, '..', 'samples');
+    const runs = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+    assert.ok(runs.length >= 3);
+    for (const run of runs) {
+      const names = ['viewer.json', 'result.json', 'manifest.json'];
+      assert.equal((await load(Object.fromEntries(names.map((f) => [f, sample(run, f)])))).store.runId, run);
+    }
+  });
+}

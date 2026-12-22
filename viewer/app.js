@@ -346,7 +346,14 @@
     }
   }
 
-  /** The files of one replay must name one run. Otherwise the verdict of another run would show on this flight. */
+  /** Slack for rounded sample times (s). Runner and exporter times are exact; hand-made files may round to 0.1 s. */
+  const END_SLACK_S = 0.05;
+
+  /**
+   * The files of one replay must be from one run. Otherwise the verdict of another run would show on this flight.
+   * A run_id alone does not show that, because repeated sweeps used the same IDs again: every other fact that two
+   * files both have must agree too (FORMAT.md). A field that a file does not have is not checked.
+   */
   function checkSameRun(viewer, result, manifest) {
     const files = [['viewer.json', viewer], ['result.json', result], ['manifest.json', manifest]].filter((f) => f[1] !== null);
     if (files.length < 2) return;
@@ -357,6 +364,34 @@
     });
     if (ids.some((id) => id !== ids[0])) {
       throw new Error('These files are from different runs: ' + files.map(([name], i) => name + ' has run_id "' + ids[i] + '"').join(', '));
+    }
+    const V = 'viewer.json', R = 'result.json', M = 'manifest.json';
+    const src = isObj(viewer.source) ? viewer.source : {}, res = result || {}, man = manifest || {};
+    const differ = (a, b) => { throw new Error('These files are from different runs, although run_id "' + ids[0] + '" is the same: ' + a + ', ' + b); };
+    const has = (name, key, value) => name + ' has ' + key + ' ' + JSON.stringify(value);
+    const same = (aName, aKey, a, bName, bKey, b) => {
+      if (a !== undefined && a !== null && b !== undefined && b !== null && a !== b) differ(has(aName, aKey, a), has(bName, bKey, b));
+    };
+    const scenario = (o) => (isObj(o.scenario) ? o.scenario.name : undefined);
+    same(R, 'seed', res.seed, M, 'seed', man.seed);
+    same(R, 'scenario.name', scenario(res), M, 'scenario.name', scenario(man));
+    same(R, 'mode', res.mode, M, 'mode', man.mode);
+    same(V, 'source.tlog_records', src.tlog_records, R, 'tlog_records', res.tlog_records);
+
+    // Clocks. A runner result counts from started_unix_us. A derived result (exporter) counts from t0, like series.t.
+    const t0 = src.t0_unix_us, start = man.started_unix_us;
+    const dur = isNum(res.duration_us) ? res.duration_us : null, derived = res.derived === true;
+    let offset = 0; // from time zero of the result to time zero of the viewer, in microseconds
+    if (isNum(t0) && isNum(start)) {
+      const end = dur !== null && !derived ? start + dur : Infinity;
+      if (src.t0 === 'run-start') same(V, 'source.t0_unix_us', t0, M, 'started_unix_us', start);
+      else if (t0 < start) differ(has(V, 'source.t0_unix_us', t0), has(M, 'started_unix_us', start) + ' (later)');
+      else if (t0 > end) differ(has(V, 'source.t0_unix_us', t0), has(M, 'started_unix_us', start) + ' and ' + has(R, 'duration_us', dur) + ' (the run ended at ' + end + ')');
+      if (!derived) offset = t0 - start;
+    }
+    const ts = viewer.series.t, last = ts.length ? ts[ts.length - 1] + offset / 1e6 : 0;
+    if (dur !== null && last > dur / 1e6 + END_SLACK_S) {
+      throw new Error('These files do not belong together: viewer.json has samples until ' + last.toFixed(3) + ' s, but result.json has duration_us ' + dur + ' (' + (dur / 1e6).toFixed(3) + ' s)');
     }
   }
 
@@ -409,7 +444,7 @@
   const state = {
     store: new TelemetryStore(), result: null, manifest: null, summary: null,
     t: 0, dur: 0, hasRun: false, playing: false, speed: 1, last: 0, scene: null, events: [], recMode: false, follow: false,
-    lastEvt: '', per: null, city: null, cine: null,
+    lastEvt: null, per: null, city: null, cine: null, // lastEvt null: no event label written yet for this run
   };
   // presentation: onboard inset (pip), which view fills the card (main), M3 HUD on/off, camera spec
   const pres = { pip: true, main: 'scene', hud: true, hfov: null, res: null, intr: null, hud3: null, pipOv: null, cineOv: null };
@@ -617,7 +652,7 @@
       t: e.t_us / 1e6, kind: String(e.kind), failed: e.kind === 'run_failed',
     }));
     state.summary = summarizeResult(res, bundle.manifest, bundle.store);
-    state.t = 0; state.playing = false; state.lastEvt = '';
+    state.t = 0; state.playing = false; state.lastEvt = null;
     const pr = root.PLVHud ? root.PLVHud.parsePerception(bundle.raw) : { data: null, warning: null };
     state.per = pr.data;
     showBanner(bundle.store.length ? (pr.warning || '') : 'This run has no telemetry samples (empty series).', 'warn');
@@ -629,7 +664,7 @@
     drawCharts();
     syncPlayButton();
     render();
-    if (state.cine) startCine();
+    if (state.cine) { if (canPresent()) startCine(); else stopCine(); } // a run without samples has nothing to play
   }
 
   async function loadFromParam(runParam, remember) {
@@ -734,14 +769,22 @@
     let evt = '';
     for (const e of state.events) if (e.t <= state.t + 1e-9) evt = e.kind;
     if (evt !== state.lastEvt) { state.lastEvt = evt; $('evtNow').textContent = eventLabel(evt); $('hudEvt').textContent = eventLabel(evt); }
-    if (!s) { $('hudAlt').textContent = '–'; $('hudVs').textContent = '–'; if (state.scene) state.scene.update(null, 0); return; }
+    const chip = $('hudState');
+    if (!s) { // no sample: nothing of the previous run may stay on the screen
+      ['hudAlt', 'hudVs', 'valAlt', 'valVz'].forEach((id) => { $(id).textContent = '–'; });
+      ['hudState', 'hudFmode', 'hudArm'].forEach((id) => { $(id).textContent = ''; });
+      chip.style.background = ''; chip.style.color = '';
+      $('hudArm').className = '';
+      if (state.scene) state.scene.update(null, 0);
+      presentFrame(null, { label: '', color: '', fg: '' });
+      return;
+    }
     const st = state.store;
     const lt = st.labelTable();
     const sname = st.hasState ? st.states[s.state] : st.modes[s.mode];
     const tok = stateToken(lt.names[s.code], s.code);
     $('hudAlt').textContent = s.alt.toFixed(2);
     $('hudVs').textContent = fmtSigned(-s.vz, 2);
-    const chip = $('hudState');
     chip.textContent = sname || '';
     chip.style.background = tokenColor(tok);
     chip.style.color = readableOn(tokenColor(tok));
@@ -906,20 +949,20 @@
     layoutViews();
   }
 
-  /** Per-frame overlay update: M3 HUD, PiP marks, cinematic telemetry chip. */
+  /** Per-frame overlay update: M3 HUD, PiP marks, cinematic telemetry chip. s = null (no sample) clears them. */
   function presentFrame(s, chip) {
     const Hc = root.PLVHud;
     if (!Hc || !pres.intr) return;
     const e = effectiveView();
-    const needHud = e.hud && pres.hud3, needPip = e.pip && e.main === 'scene' && pres.pipOv;
-    if (state.cine && pres.cineOv && state.cine.d) pres.cineOv.update(state.cine.d, { label: chip.label.toUpperCase(), color: chip.color, fg: chip.fg, alt: 'ALT ' + s.alt.toFixed(1) + ' m' });
+    const needHud = (e.hud || !s) && pres.hud3, needPip = ((e.pip && e.main === 'scene') || !s) && pres.pipOv;
+    if (state.cine && pres.cineOv && state.cine.d) pres.cineOv.update(state.cine.d, { label: chip.label.toUpperCase(), color: chip.color, fg: chip.fg, alt: s ? 'ALT ' + s.alt.toFixed(1) + ' m' : '' });
     if (!needHud && !needPip) return;
     const st = state.store, pad = { n: st.pad.n, e: st.pad.e, d: 0 };
-    const res = state.result;
+    const res = state.result, sum = state.summary || {};
     const m = Hc.hudModel({
-      sample: s, store: st, per: state.per, result: res, verdict: state.summary.verdict,
+      sample: s, store: st, per: state.per, result: res, verdict: sum.verdict, verdictSource: sum.source,
       failure: res && res.failure_reason && typeof res.failure_reason === 'object' ? res.failure_reason.code : null,
-      mode: state.summary.mode, t: state.t, intr: pres.intr, pad,
+      mode: sum.mode, t: state.t, intr: pres.intr, pad,
       padYawDeg: state.city ? state.city.vertiport.pad.yaw_deg : 0, tagSize: Hc.TAG_BLACK_M, mountUp: Hc.CAMERA_DEFAULT.mount_up_m,
     });
     if (needHud) {
@@ -936,7 +979,7 @@
     const scen = (res.scenario && res.scenario.name) || (man.scenario && man.scenario.name) || '';
     const synthetic = !!(st.source && st.source.kind === 'synthetic');
     const vl = verdictLabels(sum);
-    const vtxt = vl.word;
+    const vtxt = vl.pill; // says "(operator)" when a person typed the verdict
     const tone = sum.verdict === 'pass' ? '#2fd16b' : sum.verdict === 'fail' ? '#cf3a2c' : '#77818b';
     const fr = res.failure_reason && typeof res.failure_reason === 'object' ? String(res.failure_reason.code) : '';
     const metrics = [];

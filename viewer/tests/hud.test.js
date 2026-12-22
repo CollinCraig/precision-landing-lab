@@ -99,6 +99,14 @@ test('hudBanner: ABORT and LANDED texts use only the fields the run has', () => 
   assert.equal(H.hudBanner({ cat: 'descend', armed: false, alt: 0.05, result: null }).kind, 'landed', 'disarmed on the deck counts as landed');
 });
 
+test('hudBanner: an operator verdict is never shown as the verdict of the run', () => {
+  const text = (verdict, verdictSource) => H.hudBanner({ cat: 'landed', armed: false, alt: 0, verdict, verdictSource, result: {} }).text;
+  assert.equal(text('pass', 'operator'), 'LANDED · PASS (OPERATOR)');
+  assert.equal(text('fail', 'operator'), 'LANDED · FAIL (OPERATOR)');
+  assert.equal(text('pass', 'runner'), 'LANDED · RUN PASS');
+  assert.equal(text('unknown', 'none'), 'LANDED');
+});
+
 const v1 = () => ({
   schema_version: 1, run_id: 'x', modes: ['GUIDED', 'LAND'], states: ['takeoff', 'descend', 'landed'],
   series: {

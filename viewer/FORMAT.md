@@ -25,8 +25,7 @@ only `viewer.json`).
 
 `lab/export_tlog.py` writes `viewer.json` from a tlog (procedure:
 `docs/export-flight.md`). It follows the mapping below, with these
-differences: it takes time zero from the first tlog record (there is no
-`manifest.json` for a manual SITL flight), it writes no `series.state` and no
+differences: time zero depends on the tlog (`source.t0`, below), it writes no `series.state` and no
 `states` (a tlog has no mission state), and it adds the optional columns
 `series.roll`, `series.pitch` and `series.yaw` (degrees, from ATTITUDE; the
 viewer ignores them; a value is `null` before the first ATTITUDE record or
@@ -38,10 +37,24 @@ writes a derived `result.json` that has
 changes and arm changes. Event kinds: `ack:<command>:<result>`,
 `statustext:<severity>: <text>`, `mode:<NAME>`, `armed`, `disarmed`.
 
+**Time zero.** `source.t0` names the event at `series.t` = 0, and
+`source.t0_unix_us` is its Unix time in microseconds:
+
+| `source.t0` | Time zero | Used for |
+| --- | --- | --- |
+| `run-start` | exactly `manifest.started_unix_us`, the clock of the runner's `result.json` | default for a runner directory |
+| `first-record` | the first tlog record | default for a tlog without a runner manifest (a manual SITL flight); older exports of runner directories |
+| `first-position` | the first GLOBAL_POSITION_INT record | `--t0 first-position` |
+
+A derived `result.json` counts `duration_us` and event times from the same time
+zero as the `viewer.json` of that export, not from the manifest start.
+`source.tlog_records` is the number of records in the tlog.
+
 **Verdict source.** `result.json` can have `verdict_source`. The value
 `"operator"` means a person typed the verdict (`--verdict`). No runner or
 validator produced it. The viewer then shows `PASS (operator)` or
-`FAIL (operator)` in the header, the cinematic result card says
+`FAIL (operator)` in the header, on the M3 HUD banner and on the cinematic
+cards (never `RUN PASS`), the cinematic result card says
 `RESULT · OPERATOR VERDICT, NOT A RUNNER RESULT`, and the notes say that the
 verdict is not a runner result. Without `verdict_source`, the viewer treats
 `success` as the runner's reported outcome.
@@ -104,8 +117,22 @@ Rules (enforced by `parseViewer` in `app.js`, tested in `tests/app.test.js`):
 - `run_id` names the run. When `result.json` or `manifest.json` is loaded too,
   every file must have the same `run_id`. The viewer refuses a mixed set, so
   the verdict of one run never shows on the flight of another.
-- `source` and `frame` are informational. `source.kind: "synthetic"`
-  shows a "synthetic" badge.
+- A `run_id` can repeat (older sweeps used the same IDs again), so the viewer
+  also refuses a set in which two files disagree. It checks a rule only when
+  both files have the fields:
+  - `seed`, `scenario.name` and `mode` are equal in `result.json` and
+    `manifest.json`.
+  - `source.tlog_records` is equal to `tlog_records` in `result.json`.
+  - With `source.t0: "run-start"`, `source.t0_unix_us` is equal to
+    `started_unix_us` in `manifest.json`. With any other `source.t0` it is not
+    before `started_unix_us`, and not after `started_unix_us + duration_us`
+    when a runner `result.json` is loaded (a derived one does not count from
+    the manifest start, so it gives no upper limit).
+  - The last sample is not after `duration_us` (0.05 s slack for rounded
+    times). For a runner `result.json`, the viewer first adds
+    `t0_unix_us - started_unix_us` to the sample time when both are known.
+- The other `source` fields and `frame` are informational.
+  `source.kind: "synthetic"` shows a "synthetic" badge.
 - Unknown top-level keys are ignored (the viewer is a reader, not a validator).
 - Coordinates: NED relative to home. `d` is down, so altitude is `-d`.
   The viewer draws the deck top at altitude 0 and the pad at `pad` (default 0,0).

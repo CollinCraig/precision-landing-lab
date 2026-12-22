@@ -142,7 +142,8 @@
 
   /**
    * ABORT / LANDED banner, or null. ctx = {cat, name, armed, alt, verdict,
-   * result (result.json or null), failure (code or null), limit}.
+   * verdictSource ('runner' or 'operator'), result (result.json or null),
+   * failure (code or null), limit}.
    */
   function hudBanner(ctx) {
     const L = isNum(ctx.limit) ? ctx.limit : LIMIT_M;
@@ -159,8 +160,8 @@
       if (isNum(r.horizontal_error_m)) parts.push('ERROR ' + formatCm(r.horizontal_error_m) + ' cm');
       if (isNum(r.touchdown_speed_mps)) parts.push('TOUCHDOWN ' + r.touchdown_speed_mps.toFixed(2) + ' m/s');
       if (isNum(r.horizontal_error_m)) parts.push(r.horizontal_error_m <= L ? 'WITHIN ' + Math.round(L * 100) + ' cm' : 'OUTSIDE ' + Math.round(L * 100) + ' cm');
-      if (ctx.verdict === 'pass') parts.push('RUN PASS');
-      else if (ctx.verdict === 'fail') parts.push('RUN FAIL');
+      const word = ctx.verdict === 'pass' ? 'PASS' : ctx.verdict === 'fail' ? 'FAIL' : '';
+      if (word) parts.push(ctx.verdictSource === 'operator' ? word + ' (OPERATOR)' : 'RUN ' + word); // "RUN" = the runner's verdict
       const bad = ctx.verdict === 'fail' || (isNum(r.horizontal_error_m) && r.horizontal_error_m > L);
       return { kind: 'landed', color: bad ? '#b4651a' : '#1d8f4a', text: parts.join(' · ') };
     }
@@ -282,7 +283,7 @@
 
   /**
    * Full HUD model for one instant. in = {sample (store.sampleAt), store,
-   * per (parsePerception().data or null), result, verdict, failure, mode, t,
+   * per (parsePerception().data or null), result, verdict, verdictSource, failure, mode, t,
    * intr, pad: {n, e, d}, padYawDeg, tagSize, mountUp (camera height above
    * the skid feet, m)}.
    * Every optional panel has a show flag; v1 data hides estimate and confidence.
@@ -327,7 +328,7 @@
       showConfidence: !!est, confidence: est ? est.confidence : null, confTone: est ? confidenceTone(est.confidence, minConf) : null, minConf,
       latency: est && isNum(est.latency_s) ? est.latency_s : null, rate: per ? per.camera.rate_hz : null,
       source: est ? (per.estimate.source || null) : null,
-      banner: s ? hudBanner({ cat, name, armed: !!s.armed, alt: s.alt, verdict: inp.verdict, result: inp.result, failure: inp.failure, limit }) : null,
+      banner: s ? hudBanner({ cat, name, armed: !!s.armed, alt: s.alt, verdict: inp.verdict, verdictSource: inp.verdictSource, result: inp.result, failure: inp.failure, limit }) : null,
       mode: inp.mode || null,
     };
   }

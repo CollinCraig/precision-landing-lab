@@ -118,16 +118,16 @@
     const minTxt = s('text', { y: 34, 'font-size': 11, 'text-anchor': 'middle', opacity: '.7' }, confG);
     const telem = s('text', { x: 20, y: 82, 'font-size': 15 }, cp);
 
-    // bottom-right: pad-centre offset inset (NED, north up, 3 px per cm)
+    // bottom-right: pad-centre offset inset (NED, north up); the outer ring (75 px) is the pass limit
     const ip = s('g', { transform: 'translate(900 444)' }, L);
     s('rect', { width: 340, height: 240, rx: 10, fill: C.panel, stroke: C.panelLine }, ip);
     s('text', { x: 20, y: 30, 'font-size': 14, 'letter-spacing': 2, opacity: '.75' }, ip, 'PAD-CENTRE OFFSET · NED');
     const ic = s('g', { transform: 'translate(170 126)' }, ip);
     s('circle', { r: 75, fill: 'none', stroke: C.limit, 'stroke-width': 1.4, 'stroke-dasharray': '4 4' }, ic);
-    s('circle', { r: 30, fill: 'none', stroke: 'rgba(233,243,246,.35)' }, ic);
+    const ring10 = s('circle', { r: 30, fill: 'none', stroke: 'rgba(233,243,246,.35)' }, ic);
     s('path', { d: 'M-88 0 H88 M0 -88 V88', stroke: 'rgba(233,243,246,.18)' }, ic);
     const insetLim = s('text', { x: 54, y: -58, 'font-size': 11.5, fill: C.limitText }, ic);
-    s('text', { x: 22, y: -24, 'font-size': 11.5, opacity: '.6' }, ic, '10');
+    const ring10Txt = s('text', { x: 22, y: -24, 'font-size': 11.5, opacity: '.6' }, ic, '10');
     s('text', { x: 5, y: -78, 'font-size': 11, opacity: '.6' }, ic, 'N');
     const insetTruth = s('g', { stroke: '#fff', 'stroke-width': 2.2 }, ic);
     s('path', { d: 'M-7 -7 L7 7 M7 -7 L-7 7' }, insetTruth);
@@ -233,7 +233,7 @@
           show(estMark, true);
         } else show(estMark, false);
         // error panel
-        const L_ = m.limit, Hc = H();
+        const Hc = H(), L_ = Number.isFinite(m.limit) && m.limit > 0 ? m.limit : Hc.LIMIT_M;
         errTitle.textContent = 'HORIZONTAL ERROR · ' + (m.posSrc === 'truth' ? 'TRUTH' : 'TELEMETRY');
         const big = Hc.formatCm(m.err);
         errBig.textContent = big;
@@ -241,11 +241,12 @@
         errUnit.setAttribute('x', f1(20 + big.length * 33.6 + 8));
         show(eeG, m.showEstimate);
         eeTxt.textContent = m.estErr === null ? 'no est.' : Hc.formatCm(m.estErr) + ' cm';
-        const ly = 56 - Math.min(L_ * 100, 32) / 32 * 56;
+        const full = L_ * 128; // sparkline full scale in cm: 1.28 x the limit (32 cm for 25 cm)
+        const ly = 56 - L_ * 100 / full * 56;
         set(limLine, { y1: f1(ly), y2: f1(ly) });
         set(limTxt, { y: f1(Math.max(10, ly - 3)) });
         limTxt.textContent = Math.round(L_ * 100) + ' cm pass limit';
-        spark.setAttribute('points', (info.hist || []).map((h) => f1((h.t + 10) * 30) + ',' + f1(56 - Math.min(h.err * 100, 32) / 32 * 56)).join(' '));
+        spark.setAttribute('points', (info.hist || []).map((h) => f1((h.t + 10) * 30) + ',' + f1(56 - Math.min(h.err * 100, full) / full * 56)).join(' '));
         // confidence panel
         show(confG, m.showConfidence);
         cp.setAttribute('transform', m.showConfidence ? 'translate(400 590)' : 'translate(400 634)');
@@ -265,10 +266,13 @@
         if (m.latency !== null) parts.push('latency ' + Math.round(m.latency * 1000) + ' ms');
         if (m.rate) parts.push(m.rate + ' Hz');
         telem.textContent = parts.join(' · ');
-        // offset inset (3 px per cm, clamp at the frame)
+        // offset inset (the limit ring is 75 px, clamp at the frame)
+        const pxPerM = 75 / L_, r10 = 0.1 * pxPerM, ringOn = r10 >= 12 && r10 <= 65; // hide the 10 cm ring where it does not fit
+        set(ring10, { r: f1(r10), opacity: ringOn ? 1 : 0 });
+        set(ring10Txt, { x: f1(r10 * 22 / 30), y: f1(r10 * -24 / 30), opacity: ringOn ? '.6' : 0 });
         const place = (g, o) => {
           if (!o) { show(g, false); return; }
-          let x = o.e * 300, y = -o.n * 300;
+          let x = o.e * pxPerM, y = -o.n * pxPerM;
           const r = Math.hypot(x, y);
           if (r > 86) { x *= 86 / r; y *= 86 / r; }
           g.setAttribute('transform', 'translate(' + f1(x) + ' ' + f1(y) + ')');
