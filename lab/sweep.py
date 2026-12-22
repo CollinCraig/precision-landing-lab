@@ -20,6 +20,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -58,36 +59,61 @@ BUILTIN_SHA256 = "4caa3e509113eb1622383fa55f11a0078f2526042481095c056a22d04c1b9b
 
 
 # --- suite and conditions (pure) --------------------------------------------------------------
-def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+def _number(value, low=0.0):
+    """True for a finite number from `low` to 1e6. The largest value keeps every parameter inside the
+    single-precision range of MAVLink. json.loads accepts NaN, and a comparison with NaN is false."""
+    return type(value) in (int, float) and low <= value <= 1e6
 
 
 def load_suite(path):
-    """Read and check a suite file. Return (suite, sha256 of the file)."""
+    """Read and check a suite file. Return (suite, sha256 of the file). Raise ValueError when a value
+    could not be used: every number is checked here, before the sweep reserves or starts anything."""
     data = Path(path).read_bytes()
     suite = json.loads(data)
     need = {"suite", "version", "purpose", "registered", "ardupilot", "speedup", "limits", "mission",
             "scoring", "wind", "faults", "seeds"}
-    if set(suite) != need:
+    if not isinstance(suite, dict) or set(suite) != need:
         raise ValueError(f"suite fields must be exactly {sorted(need)}")
+    # The name becomes a part of the sweep folder name.
+    if not isinstance(suite["suite"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", suite["suite"]):
+        raise ValueError("suite must be a name of letters, digits, dots, hyphens and underscores")
+    if type(suite["version"]) is not int or suite["version"] < 1:
+        raise ValueError("version must be a whole number above 0")
+    if not isinstance(suite["ardupilot"], str) or not suite["ardupilot"].strip():
+        raise ValueError("ardupilot must name the version")
+    for section, keys in (("limits", ("run_wall_s", "start_wall_s", "ready_sim_s", "flight_sim_s")),
+                          ("mission", ("takeoff_alt_m", "hold_s", "pad_north_m", "pad_east_m")),
+                          ("scoring", ("pad_radius_m", "crash_speed_mps")),
+                          ("wind", ("speed_mps", "direction_deg", "turbulence_mps", "full_strength_alt_m")),
+                          ("faults", ("weights", "start_after_descent_s", "duration_s", "gps_glitch_m"))):
+        if not isinstance(suite[section], dict) or not set(keys) <= set(suite[section]):
+            raise ValueError(f"{section} must be an object with {', '.join(keys)}")
     seeds = suite["seeds"]
-    if not seeds or len(set(seeds)) != len(seeds) or any(type(s) is not int or not 0 <= s < 2**63 for s in seeds):
+    if not isinstance(seeds, list) or not seeds or any(type(s) is not int or not 0 <= s < 2**63 for s in seeds) \
+            or len(set(seeds)) != len(seeds):
         raise ValueError("seeds must be distinct non-negative integers")
-    if set(suite["faults"]["weights"]) != set(FAULT_KINDS):
+    weights = suite["faults"]["weights"]
+    if not isinstance(weights, dict) or set(weights) != set(FAULT_KINDS):
         raise ValueError(f"fault weights must name exactly {FAULT_KINDS}")
-    weights = suite["faults"]["weights"].values()
-    if not all(_number(w) and w >= 0 for w in weights) or not math.isclose(sum(weights), 1.0, abs_tol=1e-9):
+    if not all(_number(w) for w in weights.values()) or not math.isclose(sum(weights.values()), 1.0, abs_tol=1e-9):
         raise ValueError("fault weights must not be negative and must add up to 1")
     if type(suite["speedup"]) is not int or not 1 <= suite["speedup"] <= 20:
         raise ValueError("speedup must be a whole number from 1 to 20")
     for key in ("run_wall_s", "start_wall_s", "ready_sim_s", "flight_sim_s"):
-        if not 0 < suite["limits"][key] <= 3600:
+        if not _number(suite["limits"][key]) or not 0 < suite["limits"][key] <= 3600:
             raise ValueError(f"limits.{key} must be in (0, 3600]")
-    # json.loads accepts NaN, and every comparison with NaN is false: a NaN crash speed would never see a crash.
-    for key in ("pad_radius_m", "crash_speed_mps"):
-        value = suite["scoring"].get(key)
-        if not _number(value) or value <= 0:
-            raise ValueError(f"scoring.{key} must be a finite number above 0")
+    for section, key in (("scoring", "pad_radius_m"), ("scoring", "crash_speed_mps"), ("mission", "takeoff_alt_m"),
+                         ("wind", "full_strength_alt_m")):
+        if not _number(suite[section][key]) or suite[section][key] == 0:
+            raise ValueError(f"{section}.{key} must be a finite number above 0")
+    for key, low in (("hold_s", 0.0), ("pad_north_m", -1e6), ("pad_east_m", -1e6)):
+        if not _number(suite["mission"][key], low):
+            raise ValueError(f"mission.{key} must be a finite number" + ("" if low else ", 0 or more"))
+    for section, key in (("wind", "speed_mps"), ("wind", "direction_deg"), ("wind", "turbulence_mps"),
+                         ("faults", "start_after_descent_s"), ("faults", "duration_s"), ("faults", "gps_glitch_m")):
+        bounds = suite[section][key]
+        if not isinstance(bounds, list) or len(bounds) != 2 or not all(_number(b) for b in bounds) or bounds[0] > bounds[1]:
+            raise ValueError(f"{section}.{key} must be [low, high]: two finite numbers, 0 or more, in that order")
     return suite, hashlib.sha256(data).hexdigest()
 
 

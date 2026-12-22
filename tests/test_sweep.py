@@ -5,6 +5,7 @@ a fake flight class returns a made-up observation, and hand-made telemetry value
 touchdown tracker. No number here is a flight result.
 """
 import copy
+import io
 import json
 import math
 import os
@@ -79,9 +80,10 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(suite_id(), {"name": "dev-sweep", "version": 1, "sha256": V1_FILE_SHA256,
                                       "plan_sha256": V1_PLAN_SHA256, "registered": True, "seeds_in_suite": 100})
 
-    def test_a_checkout_keeps_the_registered_bytes_on_every_system(self):
-        """The registry pins file bytes. Git for Windows writes CRLF unless the repository says otherwise,
-        and then the sweep refuses its own default suite."""
+    def test_the_git_attributes_ask_for_lf_line_endings(self):
+        """The registry pins file bytes. Git for Windows writes CRLF unless .gitattributes says otherwise,
+        and then the sweep refuses its own default suite. This checks the policy, not the bytes on disk: a
+        checkout from before the policy keeps its line endings (docs/setup-wsl.md)."""
         done = subprocess.run(["git", "check-attr", "eol", "--", "evals/suites/dev-sweep-v1.json", "scripts/sitl-up"],
                               cwd=ROOT, capture_output=True, text=True, check=True)
         self.assertEqual([line.rsplit(": ", 1)[1] for line in done.stdout.splitlines()], ["lf", "lf"])
@@ -156,6 +158,39 @@ class SuiteTests(unittest.TestCase):
                 self.assertTrue(0 <= cond["fault"]["start_after_descent_s"] <= 8)
                 self.assertTrue(2 <= cond["fault"]["duration_s"] <= 10)
         self.assertEqual(kinds, set(sweep.FAULT_KINDS))
+
+    def test_a_malformed_suite_stops_before_the_reservation(self):
+        """--allow-unregistered takes any file, so a wrong shape or a value that is not finite must end as a
+        usage error. It must never reach a simulator parameter."""
+        data, _ = suite()
+
+        def nested(section, **change):
+            return {section: dict(data[section], **change)}
+        changes = [{section: None} for section in ("limits", "mission", "scoring", "wind", "faults", "seeds", "suite")]
+        changes += [{"seeds": [[1]]}, {"suite": "../outside"}, {"version": "1"}, nested("faults", weights=None),
+                    nested("limits", run_wall_s="240"), nested("limits", flight_sim_s=math.nan),
+                    nested("mission", takeoff_alt_m=0), nested("mission", hold_s=None),
+                    nested("scoring", pad_radius_m=True), nested("scoring", crash_speed_mps=10 ** 400)]
+        changes += [nested("mission", **{key: bad}) for key in ("pad_north_m", "pad_east_m")
+                    for bad in (math.nan, -math.inf, "20")]
+        changes += [nested(section, **{key: bad}) for section, key in (
+                        ("wind", "speed_mps"), ("wind", "direction_deg"), ("wind", "turbulence_mps"),
+                        ("faults", "start_after_descent_s"), ("faults", "duration_s"), ("faults", "gps_glitch_m"))
+                    for bad in ([0, math.nan], [0, math.inf], [5, 1], [0], None)]
+        changes += [nested("wind", full_strength_alt_m=math.inf)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.json"
+            for text in [json.dumps({**data, "version": 99, **change}) for change in changes] + ["[]", "null"]:
+                path.write_text(text)
+                with self.subTest(text=text[:60]), mock.patch.object(sweep, "sweep") as started, \
+                        mock.patch("sys.stderr", io.StringIO()) as stderr:
+                    started.return_value = ({"counts": {}, "runs": [], "not_run_seeds": []}, 0)
+                    with self.assertRaises(SystemExit) as stop, mock.patch("sys.stdout", io.StringIO()):
+                        sweep.main(["--suite", str(path), "--allow-unregistered", "--out", str(Path(tmp) / "never")])
+                    self.assertEqual(stop.exception.code, 2, stderr.getvalue())
+                    started.assert_not_called()  # the reservation is the first step of sweep.sweep()
+            path.write_text(json.dumps(dict(data, version=99, mission=dict(data["mission"], pad_north_m=-20.5))))
+            self.assertEqual(sweep.load_suite(path)[0]["mission"]["pad_north_m"], -20.5)  # south of home is fine
 
     def test_bad_suites_are_refused(self):
         data, _ = suite()
@@ -985,7 +1020,8 @@ class ScriptedVehicle:
     `ground_mode` and disarms. It confirms every parameter request at once.
     """
 
-    def __init__(self, ground_s=10.0, ground_mode=3):
+    def __init__(self, ground_s=10.0, ground_mode=3, descent_vd=()):
+        self.descent_vd = list(descent_vd)  # the downward speeds of the descent samples, then 0.5 m/s again
         self.t, self.queue, self.mode, self.armed, self.armed_at = 0.0, [], 0, False, None
         self.ground_s, self.ground_mode, self.param_requests = ground_s, ground_mode, []
         self.mav = types.SimpleNamespace(
@@ -1017,12 +1053,14 @@ class ScriptedVehicle:
             self.mode = self.ground_mode
             self.armed = self.t - self.armed_at < 8.0 + self.ground_s
         height = self.height()
+        falling = self.armed_at is not None and self.t - self.armed_at > 7.0
+        vd = self.descent_vd.pop(0) if falling and self.descent_vd else 0.5
         self.queue += [
             Message(kind="GLOBAL_POSITION_INT", time_boot_ms=int(round(self.t * 1000)), lat=-350000000, lon=1490000000,
                     relative_alt=int(height * 1000)),
             Message(kind="HEARTBEAT", base_mode=128 if self.armed else 0, custom_mode=self.mode),
             Message(kind="SYS_STATUS", onboard_control_sensors_health=sweep_flight.PREARM_OK),
-            Message(kind="SIM_STATE", lat_int=-350000000, lon_int=1490000000, alt=584.0 + height, vd=0.5)]
+            Message(kind="SIM_STATE", lat_int=-350000000, lon_int=1490000000, alt=584.0 + height, vd=vd)]
         return None
 
 
@@ -1058,6 +1096,16 @@ class ScriptedFlightTests(unittest.TestCase):
         self.assertEqual(obs["fault_actions"], [])
         self.assertEqual(sweep_flight.exposure(cond["fault"], obs["fault_actions"])["injected"], "not_sent")
         self.assertIsNone(obs["takeover"])
+
+    def test_a_truth_sample_that_is_not_finite_hides_no_crash_in_the_real_loop(self):
+        """max(NaN, 3.2) is NaN and max(3.2, NaN) is 3.2: a NaN before a hard touchdown hid the crash."""
+        _, obs = self.fly(seed=5207, descent_vd=(0.5, 1.0, 3.2, 3.2))
+        self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], "crash")
+        for bad in (math.nan, math.inf):
+            _, obs = self.fly(seed=5207, descent_vd=(0.5, bad, 3.2, 3.2))
+            self.assertEqual((obs["stop"], obs["max_impact_mps"]), ("complete", 3.2))
+            self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], "crash")
+            json.dumps(obs, allow_nan=False)  # the evidence can be written
 
     def test_an_armed_guided_heartbeat_on_the_ground_earns_no_lua_credit(self):
         """B5, round 2, through the real loop: GUIDED appears only after the touchdown, while still armed."""
