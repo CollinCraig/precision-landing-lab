@@ -176,7 +176,7 @@ const LOADERS = {
     const real = globalThis.fetch;
     globalThis.fetch = async (url) => {
       const text = texts[new URL(url).pathname.split('/').pop()];
-      return { ok: text !== undefined, status: text === undefined ? 404 : 200, json: async () => JSON.parse(text) };
+      return { ok: text !== undefined, status: text === undefined ? 404 : 200, text: async () => text, json: async () => JSON.parse(text) };
     };
     try { return await P.ReplaySource.fromUrl('runs/x/', 'http://127.0.0.1:8000/viewer/'); } finally { globalThis.fetch = real; }
   },
@@ -255,6 +255,25 @@ for (const [name, load] of Object.entries(LOADERS)) {
     await loads({ manifest: { seed: undefined, scenario: undefined, mode: undefined } }, 'a missing field is not checked');
   });
 
+  test(name + ' compares uint64 seeds beyond Number.MAX_SAFE_INTEGER without rounding', async () => {
+    const withRawSeeds = (resSeed, manSeed) => {
+      const base = runnerSet({});
+      base['result.json'] = base['result.json'].replace('"seed":3', '"seed":' + resSeed);
+      base['manifest.json'] = base['manifest.json'].replace('"seed":3', '"seed":' + manSeed);
+      return base;
+    };
+    await assert.rejects(
+      load(withRawSeeds('9007199254740993', '9007199254740992')),
+      /result\.json has seed 9007199254740993, manifest\.json has seed 9007199254740992/
+    );
+    await assert.rejects(
+      load(withRawSeeds('18446744073709551615', '18446744073709551614')),
+      /result\.json has seed 18446744073709551615, manifest\.json has seed 18446744073709551614/
+    );
+    assert.equal((await load(withRawSeeds('9007199254740993', '9007199254740993'))).store.runId, 'S1');
+    assert.equal((await load(withRawSeeds('18446744073709551615', '18446744073709551615'))).store.runId, 'S1');
+  });
+
   test(name + ' loads every bundled sample folder', async () => {
     const dir = path.join(__dirname, '..', 'samples');
     const runs = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
@@ -265,3 +284,22 @@ for (const [name, load] of Object.entries(LOADERS)) {
     }
   });
 }
+
+test('fromUrl refuses unsafe integer seeds when a response provides json() without text()', async () => {
+  const base = runnerSet({});
+  base['result.json'] = base['result.json'].replace('"seed":3', '"seed":9007199254740993');
+  base['manifest.json'] = base['manifest.json'].replace('"seed":3', '"seed":9007199254740992');
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const text = base[new URL(url).pathname.split('/').pop()];
+    return { ok: text !== undefined, status: text === undefined ? 404 : 200, json: async () => JSON.parse(text) };
+  };
+  try {
+    await assert.rejects(
+      P.ReplaySource.fromUrl('runs/x/', 'http://127.0.0.1:8000/viewer/'),
+      /outside JavaScript safe integer range/
+    );
+  } finally {
+    globalThis.fetch = real;
+  }
+});

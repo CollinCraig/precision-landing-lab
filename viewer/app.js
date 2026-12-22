@@ -334,13 +334,93 @@
    * 2. Data sources
    * =================================================================== */
 
+  const RAW_SEEDS = new WeakMap();
+
+  /**
+   * Read the exact top-level "seed" number token from already-validated JSON text.
+   * Run-format seeds are uint64 and can exceed Number.MAX_SAFE_INTEGER (2^53 - 1).
+   */
+  function extractTopLevelSeedToken(text) {
+    const n = text.length;
+    let i = 0;
+    const skipWs = () => { while (i < n && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n')) i++; };
+    const skipStr = () => {
+      const start = i;
+      i++; // opening quote
+      while (i < n) {
+        if (text[i] === '\\') { i += 2; continue; }
+        if (text[i] === '"') { i++; return text.slice(start, i); }
+        i++;
+      }
+      return null;
+    };
+    const skipVal = () => {
+      skipWs();
+      if (i >= n) return null;
+      const c = text[i];
+      if (c === '"') return skipStr();
+      if (c === '{' || c === '[') {
+        let depth = 0;
+        const start = i;
+        while (i < n) {
+          const ch = text[i];
+          if (ch === '"') { skipStr(); continue; }
+          if (ch === '{' || ch === '[') depth++;
+          else if (ch === '}' || ch === ']') { depth--; i++; if (depth === 0) return text.slice(start, i); continue; }
+          i++;
+        }
+        return null;
+      }
+      const start = i;
+      while (i < n && text[i] !== ',' && text[i] !== '}' && text[i] !== ']' && text[i] !== ' ' && text[i] !== '\t' && text[i] !== '\r' && text[i] !== '\n') i++;
+      return text.slice(start, i);
+    };
+    skipWs();
+    if (text[i] !== '{') return undefined;
+    i++;
+    let found = undefined;
+    while (i < n) {
+      skipWs();
+      if (text[i] === '}') break;
+      if (text[i] !== '"') return undefined;
+      const rawKey = skipStr();
+      if (rawKey === null) return undefined;
+      skipWs();
+      if (text[i] !== ':') return undefined;
+      i++;
+      const rawVal = skipVal();
+      if (rawVal === null) return undefined;
+      if (JSON.parse(rawKey) === 'seed') found = rawVal;
+      skipWs();
+      if (text[i] === ',') { i++; continue; }
+      if (text[i] === '}') break;
+      return undefined;
+    }
+    return found;
+  }
+
+  function parseJsonText(text) {
+    const obj = JSON.parse(text);
+    if (isObj(obj) && typeof obj.seed === 'number') {
+      const tok = extractTopLevelSeedToken(text);
+      if (typeof tok === 'string') {
+        const canonical = /^-?\d+$/.test(tok) ? BigInt(tok).toString() : tok;
+        RAW_SEEDS.set(obj, canonical);
+      }
+    }
+    return obj;
+  }
+
   async function fetchJson(url, optional) {
     const res = await fetch(url, { cache: 'no-store' });
     if (!res.ok) {
       if (optional) return null;
       throw new Error('HTTP ' + res.status + ' for ' + url);
     }
-    try { return await res.json(); } catch (e) {
+    try {
+      if (typeof res.text === 'function') return parseJsonText(await res.text());
+      return await res.json();
+    } catch (e) {
       if (optional) return null;
       throw new Error('Not valid JSON: ' + url);
     }
@@ -372,8 +452,26 @@
     const same = (aName, aKey, a, bName, bKey, b) => {
       if (a !== undefined && a !== null && b !== undefined && b !== null && a !== b) differ(has(aName, aKey, a), has(bName, bKey, b));
     };
+    const exactSeed = (name, obj) => {
+      if (!isObj(obj) || obj.seed === undefined || obj.seed === null) return undefined;
+      if (typeof obj.seed === 'number') {
+        if (RAW_SEEDS.has(obj)) {
+          const tok = RAW_SEEDS.get(obj);
+          return { key: 'n:' + tok, label: tok };
+        }
+        if (!Number.isSafeInteger(obj.seed)) {
+          throw new Error(name + ' has seed ' + obj.seed + ' outside JavaScript safe integer range; raw JSON text is required to compare it');
+        }
+        const s = String(obj.seed);
+        return { key: 'n:' + s, label: s };
+      }
+      return { key: 'v:' + typeof obj.seed + ':' + JSON.stringify(obj.seed), label: JSON.stringify(obj.seed) };
+    };
+    const rSeed = exactSeed(R, res), mSeed = exactSeed(M, man);
+    if (rSeed !== undefined && mSeed !== undefined && rSeed.key !== mSeed.key) {
+      differ(R + ' has seed ' + rSeed.label, M + ' has seed ' + mSeed.label);
+    }
     const scenario = (o) => (isObj(o.scenario) ? o.scenario.name : undefined);
-    same(R, 'seed', res.seed, M, 'seed', man.seed);
     same(R, 'scenario.name', scenario(res), M, 'scenario.name', scenario(man));
     same(R, 'mode', res.mode, M, 'mode', man.mode);
     same(V, 'source.tlog_records', src.tlog_records, R, 'tlog_records', res.tlog_records);
@@ -414,7 +512,7 @@
       files.forEach((f) => { byName[f.name.toLowerCase()] = f; });
       const vf = byName['viewer.json'] || (files.length === 1 ? files[0] : null);
       if (!vf) throw new Error('Select viewer.json (and optionally result.json and manifest.json) together.');
-      const read = async (f) => { if (!f) return null; try { return JSON.parse(await f.text()); } catch (e) { throw new Error(f.name + ' is not valid JSON'); } };
+      const read = async (f) => { if (!f) return null; try { return parseJsonText(await f.text()); } catch (e) { throw new Error(f.name + ' is not valid JSON'); } };
       const [raw, result, manifest] = await Promise.all([read(vf), read(byName['result.json']), read(byName['manifest.json'])]);
       const store = parseViewer(raw);
       checkSameRun(raw, result, manifest);
