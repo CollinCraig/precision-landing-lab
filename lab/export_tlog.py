@@ -11,8 +11,9 @@ checks the CRC of every frame, also of the types it does not decode, with the
 table in lab/mavlink_crc_extra.py. The tests compare it with pymavlink when
 pymavlink is installed (the container venv).
 
-The exporter uses only data that the tlog contains. It reads no simulator
-truth.
+The exporter uses only data that the tlog contains, and for a tlog in a runner
+directory the start time and the run ID of the manifest.json beside it. It
+reads no simulator truth.
 
 Usage: python3 -m lab.export_tlog TLOG OUT_DIR [--run-id ID] [--t0 MODE]
        [--verdict PASS|FAIL] [--viewer-only] [--sysid N] [--compid N]
@@ -24,6 +25,7 @@ from pathlib import Path
 import struct
 import sys
 
+from lab.link import valid_run_id
 from lab.mavlink_crc_extra import CRC_EXTRA
 
 SCHEMA_VERSION = 1
@@ -66,6 +68,7 @@ MIN_PLAUSIBLE_TIMESTAMP_US = 10 ** 15  # year 2001; a tlog written by MAVProxy i
 MAX_PLAUSIBLE_TIMESTAMP_US = 4 * 10 ** 15  # year 2096
 LARGE_GAP_US = 86400 * 10 ** 6  # a gap above one day is reported, never fatal
 VERDICTS = {"PASS": True, "FAIL": False}
+T0_MODES = ("run-start", "first-record", "first-position")
 
 
 class TlogError(Exception):
@@ -198,7 +201,7 @@ def parse_tlog(buf, sysid=None, compid=None):
         if sysid is None or compid is None:
             raise TlogError("give both sysid and compid, or neither")
         vehicle = (sysid, compid)
-    first_ts = last_ts = None
+    first_ts = last_ts = min_ts = None
     stats = {"records": 0, "skipped_bytes": 0, "large_gaps": 0, "time_backwards": 0, "nonfinite_attitudes": 0}
     running_max = 0
     for item in iter_records(buf):
@@ -206,6 +209,7 @@ def parse_tlog(buf, sysid=None, compid=None):
             stats.update(item)
             break
         ts, msgid, src_sys, src_comp, payload = item
+        min_ts = ts if min_ts is None else min(min_ts, ts)  # as recorded, before the clamp below
         if ts < running_max:
             stats["time_backwards"] += 1
             ts = running_max
@@ -245,7 +249,7 @@ def parse_tlog(buf, sysid=None, compid=None):
     if not own:
         raise TlogError("no HEARTBEAT from sysid %d compid %d in the tlog" % vehicle)
     return {
-        "first_ts": first_ts, "last_ts": last_ts, "stats": stats, "vehicle": vehicle,
+        "first_ts": first_ts, "last_ts": last_ts, "min_ts": min_ts, "stats": stats, "vehicle": vehicle,
         "heartbeats": [(h[0],) + h[2:] for h in own],
         "positions": [(p[0],) + p[2:] for p in positions if p[1] == vehicle],
         "attitudes": [(a[0],) + a[2:] for a in attitudes if a[1] == vehicle],
@@ -259,14 +263,18 @@ def _clean(value, digits):
     return 0.0 if value == 0 else value  # no negative zero
 
 
-def build_replay(data, run_id="tlog-export", t0="first-record", verdict=None):
+def build_replay(data, run_id="tlog-export", t0="first-record", verdict=None, start_us=None):
     """Return (viewer_json, result_json, notes) from parse_tlog output.
 
+    `start_us` is the start of the run (manifest.started_unix_us), for t0 "run-start".
     `verdict` is None, "PASS" or "FAIL". The tlog has no verdict, so the
     operator supplies it. The result then has `success` for the viewer.
     """
-    if t0 not in ("first-record", "first-position"):
-        raise TlogError("t0 must be first-record or first-position")
+    if t0 not in T0_MODES:
+        raise TlogError("t0 must be one of: %s" % ", ".join(T0_MODES))
+    if t0 == "run-start" and start_us is None:
+        raise TlogError("t0 run-start needs the manifest.json of a runner directory beside the tlog. "
+                        "Use --t0 first-record or --t0 first-position")
     if verdict is not None:
         verdict = str(verdict).upper()
         if verdict not in VERDICTS:
@@ -277,6 +285,13 @@ def build_replay(data, run_id="tlog-export", t0="first-record", verdict=None):
         if not positions:
             raise TlogError("no GLOBAL_POSITION_INT in the tlog")
         t0_us = positions[0][0]
+    elif t0 == "run-start":
+        t0_us = start_us
+        if data["min_ts"] < t0_us:  # never negative times, and never a silent clamp or drop
+            raise TlogError(
+                "the tlog has a record %.6f s before the start of the run in manifest.json (started_unix_us). "
+                "Use --t0 first-record or --t0 first-position" % ((t0_us - data["min_ts"]) / 1e6)
+            )
 
     modes, mode_index = [], {}
     series = {k: [] for k in ("t", "n", "e", "d", "alt", "vz", "mode", "armed", "hdg")}
@@ -426,9 +441,48 @@ def _check_result_slot(path):
         )
 
 
-def export(tlog_path, out_dir, run_id=None, t0="first-record", verdict=None, viewer_only=False,
+def _runner_manifest(tlog_path):
+    """Return (started_unix_us, run_id) of the manifest.json beside the tlog, or None without that file.
+
+    The runner (lab/link.py) writes schema version 1 with both fields, and stamps every tlog record from
+    that start (docs/run-format-m1.md). Any other manifest.json raises TlogError: the start of the run is
+    then unknown, and a replay on another clock would not match the events in result.json.
+    """
+    path = tlog_path.parent / "manifest.json"
+    if not (path.exists() or path.is_symlink()):
+        return None
+    why = None
+    try:
+        manifest = json.loads(path.read_bytes())
+    except OSError as exc:
+        why = "it cannot be read (%s)" % exc.strerror
+    except (ValueError, RecursionError):
+        why = "it is not valid JSON"
+    else:
+        if not isinstance(manifest, dict):
+            why = "it is not a JSON object"
+        elif type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
+            why = "its schema_version is not 1"
+        elif not valid_run_id(manifest.get("run_id")):
+            why = "it has no valid run_id"
+        elif (type(manifest.get("started_unix_us")) is not int
+              or not MIN_PLAUSIBLE_TIMESTAMP_US <= manifest["started_unix_us"] <= MAX_PLAUSIBLE_TIMESTAMP_US):
+            why = "it has no plausible started_unix_us (Unix time in microseconds)"
+    if why:
+        raise TlogError(
+            "%s is not a usable runner manifest: %s. The start of the run is unknown. Choose time zero yourself "
+            "with --t0 first-record or --t0 first-position" % (path, why)
+        )
+    return manifest["started_unix_us"], manifest["run_id"]
+
+
+def export(tlog_path, out_dir, run_id=None, t0=None, verdict=None, viewer_only=False,
            sysid=None, compid=None):
     """Write viewer.json and result.json into out_dir. Return a summary dict.
+
+    Without `t0`, time zero is the start of the run when a runner manifest is beside the tlog
+    ("run-start", the clock of its result.json), and the first record otherwise. "run-start" also
+    takes the default run ID from the manifest. Another explicit `t0` never reads the manifest.
 
     An existing result.json that the exporter did not write is never replaced
     (TlogError). With `viewer_only` the exporter writes only viewer.json.
@@ -440,8 +494,13 @@ def export(tlog_path, out_dir, run_id=None, t0="first-record", verdict=None, vie
         buf = tlog_path.read_bytes()
     except OSError as exc:
         raise TlogError("cannot read tlog: %s" % exc.strerror) from exc
+    manifest = _runner_manifest(tlog_path) if t0 in (None, "run-start") else None
+    start_us, manifest_id = manifest or (None, None)
+    if t0 is None:
+        t0 = "run-start" if manifest else "first-record"
     data = parse_tlog(buf, sysid, compid)
-    viewer, result, notes = build_replay(data, run_id or tlog_path.parent.name or "tlog-export", t0, verdict)
+    run_id = run_id or manifest_id or tlog_path.parent.name or "tlog-export"
+    viewer, result, notes = build_replay(data, run_id, t0, verdict, start_us)
     try:
         texts = [("viewer.json", _dump(viewer))]
         if not viewer_only:
@@ -464,10 +523,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Export a MAVLink tlog to viewer replay files.")
     parser.add_argument("tlog", help="input tlog file")
     parser.add_argument("out_dir", help="output directory (viewer.json and result.json are written here)")
-    parser.add_argument("--run-id", help="run id shown in the viewer (default: name of the tlog directory)")
+    parser.add_argument("--run-id", help="run id shown in the viewer (default: the run ID of the manifest with "
+                                         "--t0 run-start, else the name of the tlog directory)")
     parser.add_argument(
-        "--t0", choices=("first-record", "first-position"), default="first-record",
-        help="time zero: first tlog record (default) or first GLOBAL_POSITION_INT (drops earlier events)",
+        "--t0", choices=T0_MODES,
+        help="time zero: the start of the run in the manifest.json beside the tlog (default when that file is "
+             "there), first tlog record (default otherwise) or first GLOBAL_POSITION_INT (drops earlier events)",
     )
     parser.add_argument(
         "--verdict", type=str.upper, choices=sorted(VERDICTS),

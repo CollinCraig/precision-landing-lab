@@ -1,7 +1,7 @@
 # Export a flight and replay it
 
 Use `lab/export_tlog.py` to convert a MAVLink tlog into replay files for the viewer.
-The exporter uses only the Python standard library. It reads only data that the tlog contains. It reads no simulator truth.
+The exporter uses only the Python standard library. It reads only data that the tlog contains and, for a run directory, the start time and the run ID in the `manifest.json` beside the tlog. It reads no simulator truth.
 
 ## What the exporter writes
 
@@ -30,10 +30,15 @@ Alternative without a server: open `viewer/index.html`, select "Load files…", 
 
 ## Options
 
+- The default time zero depends on the folder of the tlog:
+  - A run directory (a `manifest.json` is beside the tlog): the start of the run, `started_unix_us` in the manifest. The events in the run's own `result.json` use the same clock. The default run ID is then the one in the manifest.
+  - Any other folder: the first tlog record. The replay then starts with a still period before the first position sample.
+- `--t0 run-start`: ask for the start of the run. The exporter stops with an error when there is no manifest.
+- `--t0 first-record`: time zero is the first tlog record, also in a run directory.
 - `--t0 first-position`: time zero is the first position sample. The exporter drops earlier events and prints how many.
-- The default time zero is the first tlog record. The replay then starts with a still period before the first position sample.
+- The exporter never ignores a `manifest.json` that it cannot use (not valid JSON, not schema version 1, or without a valid run ID or start time), and it never writes a negative time (a record from before the start of the run). It stops with an error and writes nothing. Choose `--t0 first-record` or `--t0 first-position` to export anyway.
 - `--verdict PASS` or `--verdict FAIL`: the tlog has no verdict, so you supply it. The exporter writes `success`, `verdict` and `"verdict_source": "operator"` in the derived `result.json`. The viewer then shows `PASS (operator)` or `FAIL (operator)`. It never shows this verdict as a runner result.
-- `--viewer-only`: write only `viewer.json`. An existing `result.json` stays unchanged. Use this option for a run directory that has its own `result.json`. The viewer needs one run ID in all files: give `--run-id` the ID in that `result.json` when the folder has another name.
+- `--viewer-only`: write only `viewer.json`. An existing `result.json` stays unchanged. Use this option for a run directory that has its own `result.json`. The viewer needs one run ID in all files. With `--t0 run-start` (the default in a run directory) the ID comes from the manifest. With another `--t0`, give `--run-id` the ID in that `result.json` when the folder has another name.
 - `--sysid N --compid N`: select the vehicle yourself. The default is the first vehicle HEARTBEAT.
 
 ## Limits

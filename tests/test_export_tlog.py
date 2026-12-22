@@ -484,6 +484,82 @@ class ExportTests(unittest.TestCase):
             self.assertIn("OPERATOR VERDICT, NOT A RUNNER RESULT", labels["resultEy"])
             self.assertNotIn("REPORTED BY THE RUNNER", labels["resultEy"])
 
+    # ---- Time zero in a runner directory ----
+
+    def runner_directory(self, manifest=None, first_s=3):
+        """A run folder as the runner leaves it: the first heartbeat `first_s` after the start of the run,
+        the first position 1 s later. `manifest` replaces the text of manifest.json."""
+        run = self.dir / "copied-folder"
+        run.mkdir(exist_ok=True)
+        (run / "flight.tlog").write_bytes(record(first_s * 1_000_000, heartbeat(4, 1))
+                                          + record((first_s + 1) * 1_000_000, position(LAT, LON, 1000, 0, 0)))
+        if manifest is None:
+            manifest = json.dumps({"schema_version": 1, "run_id": "RUN-1", "seed": 1, "started_unix_us": T0})
+        (run / "manifest.json").write_text(manifest)
+        return run / "flight.tlog"
+
+    def test_a_runner_directory_uses_the_start_of_the_run_as_time_zero(self):
+        """The events in result.json count from manifest.started_unix_us. A position 4 s after the start is at
+        4 s in the replay, not at 1 s after the first record."""
+        tlog = self.runner_directory()
+        for number, options in enumerate(({}, {"t0": "run-start"})):
+            out = self.dir / f"start-{number}"
+            export(tlog, out, **options)
+            viewer = json.loads((out / "viewer.json").read_text())
+            self.assertEqual(viewer["series"]["t"], [4.0])
+            self.assertEqual((viewer["source"]["t0"], viewer["source"]["t0_unix_us"]), ("run-start", T0))
+            self.assertEqual(viewer["run_id"], "RUN-1")
+            self.assertEqual(json.loads((out / "result.json").read_text())["duration_us"], 4_000_000)
+        self.assertEqual(main([str(tlog), str(self.dir / "named"), "--run-id", "mine"]), 0)
+        self.assertEqual(json.loads((self.dir / "named" / "viewer.json").read_text())["run_id"], "mine")
+
+    def test_an_explicit_time_zero_never_reads_the_manifest(self):
+        for manifest in (None, "{not json"):
+            tlog = self.runner_directory(manifest)
+            for t0, first in (("first-record", 1.0), ("first-position", 0.0)):
+                export(tlog, self.dir / t0, t0=t0)
+                viewer = json.loads((self.dir / t0 / "viewer.json").read_text())
+                self.assertEqual((viewer["series"]["t"], viewer["source"]["t0"], viewer["run_id"]),
+                                 ([first], t0, "copied-folder"))
+
+    def test_a_tlog_without_a_manifest_keeps_the_first_record_as_time_zero(self):
+        export(self.tlog, self.dir / "default")
+        export(self.tlog, self.dir / "explicit", t0="first-record")
+        for name in ("viewer.json", "result.json"):
+            self.assertEqual((self.dir / "default" / name).read_bytes(), (self.dir / "explicit" / name).read_bytes())
+        viewer = json.loads((self.dir / "default" / "viewer.json").read_text())
+        self.assertEqual((viewer["source"]["t0"], viewer["source"]["t0_unix_us"], viewer["run_id"]),
+                         ("first-record", T0, self.dir.name))
+        with self.assertRaisesRegex(TlogError, "needs the manifest.json"):
+            export(self.tlog, self.dir / "refused", t0="run-start")
+        self.assertFalse((self.dir / "refused").exists())
+
+    def test_a_broken_manifest_is_never_ignored(self):
+        good = {"schema_version": 1, "run_id": "RUN-1", "started_unix_us": T0}
+        broken = ["", "{not json", "[]", "{}"]
+        broken += [json.dumps({**good, **change}) for change in (
+            {"schema_version": 2}, {"schema_version": True}, {"run_id": "../x"}, {"run_id": None},
+            {"started_unix_us": str(T0)}, {"started_unix_us": float(T0)}, {"started_unix_us": True},
+            {"started_unix_us": 0}, {"started_unix_us": -T0}, {"started_unix_us": 10 ** 30})]
+        for text in broken:
+            tlog = self.runner_directory(text)
+            for options in ({}, {"t0": "run-start"}):
+                with self.subTest(text=text, **options), self.assertRaisesRegex(TlogError, "--t0 first-record"):
+                    export(tlog, self.dir / "refused", **options)
+            self.assertFalse((self.dir / "refused").exists())
+
+    def test_a_record_from_before_the_start_of_the_run_is_refused(self):
+        late = json.dumps({"schema_version": 1, "run_id": "RUN-1", "started_unix_us": T0 + 3_500_000})
+        tlog = self.runner_directory(late)  # the first record is 0.5 s before the start
+        with self.assertRaisesRegex(TlogError, "0.500000 s before the start of the run.*--t0 first-record"):
+            export(tlog, self.dir / "refused")
+        # The reader moves a time that runs backwards up to the record before it. The recorded time decides.
+        tlog = self.runner_directory()
+        tlog.write_bytes(tlog.read_bytes() + record(-1_000_000, position(LAT, LON, 1000, 0, 0)))
+        with self.assertRaisesRegex(TlogError, "1.000000 s before the start of the run"):
+            export(tlog, self.dir / "refused")
+        self.assertFalse((self.dir / "refused").exists())
+
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_viewer_parser_accepts_the_output(self):
         export(self.tlog, self.dir / "replay")
