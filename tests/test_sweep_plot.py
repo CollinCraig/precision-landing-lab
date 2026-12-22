@@ -160,6 +160,19 @@ class StatisticsTests(unittest.TestCase):
         self.assertTrue(0.2 < low < 0.5 < high < 0.8)
         self.assertTrue(stats["synthetic"])
 
+    def test_a_record_that_would_corrupt_the_statistics_is_refused(self):
+        """One NaN in a sorted list moves the percentiles without any error, so the plotter must not accept it."""
+        path = self.folder / self.records[3]["run_id"] / "sweep-run.json"
+        for bad in (math.nan, math.inf, None, "0.1"):
+            record = json.loads(json.dumps(self.records[3]))
+            record["touchdown"]["east_err_m"] = bad
+            path.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "not a finite number", msg=repr(bad)):
+                self.stats()
+        path.write_text("[]")  # valid JSON of another shape
+        with self.assertRaisesRegex(ValueError, "not a pll-sweep-run"):
+            self.stats()
+
     def test_infrastructure_failures_are_listed_but_not_in_the_rate(self):
         folder = self.tmp / "infra"
         write_sweep(folder, self.records + [synthetic_record(10, None, None, "infrastructure")])

@@ -58,6 +58,10 @@ BUILTIN_SHA256 = "4caa3e509113eb1622383fa55f11a0078f2526042481095c056a22d04c1b9b
 
 
 # --- suite and conditions (pure) --------------------------------------------------------------
+def _number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def load_suite(path):
     """Read and check a suite file. Return (suite, sha256 of the file)."""
     data = Path(path).read_bytes()
@@ -71,13 +75,19 @@ def load_suite(path):
         raise ValueError("seeds must be distinct non-negative integers")
     if set(suite["faults"]["weights"]) != set(FAULT_KINDS):
         raise ValueError(f"fault weights must name exactly {FAULT_KINDS}")
-    if not math.isclose(sum(suite["faults"]["weights"].values()), 1.0, abs_tol=1e-9):
-        raise ValueError("fault weights must add up to 1")
+    weights = suite["faults"]["weights"].values()
+    if not all(_number(w) and w >= 0 for w in weights) or not math.isclose(sum(weights), 1.0, abs_tol=1e-9):
+        raise ValueError("fault weights must not be negative and must add up to 1")
     if type(suite["speedup"]) is not int or not 1 <= suite["speedup"] <= 20:
         raise ValueError("speedup must be a whole number from 1 to 20")
     for key in ("run_wall_s", "start_wall_s", "ready_sim_s", "flight_sim_s"):
         if not 0 < suite["limits"][key] <= 3600:
             raise ValueError(f"limits.{key} must be in (0, 3600]")
+    # json.loads accepts NaN, and every comparison with NaN is false: a NaN crash speed would never see a crash.
+    for key in ("pad_radius_m", "crash_speed_mps"):
+        value = suite["scoring"].get(key)
+        if not _number(value) or value <= 0:
+            raise ValueError(f"scoring.{key} must be a finite number above 0")
     return suite, hashlib.sha256(data).hexdigest()
 
 
@@ -616,6 +626,10 @@ def main(argv=None):
             REPO / "runs" / "sweeps"
             / f"{suite['suite']}-v{suite['version']}-{kind}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
         refuse_protected(out, "the sweep folder")
+        if out.exists():
+            parser.error(f"the sweep folder {out} exists. A sweep never writes into an earlier one: name a new folder")
+        if not (math.isfinite(args.max_minutes) and args.max_minutes > 0):
+            parser.error("--max-minutes must be a finite number above 0")
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(f"sweep: suite {suite['suite']} v{suite['version']}"

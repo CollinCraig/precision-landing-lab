@@ -68,7 +68,7 @@ def _read(path, fmt):
     if not path.is_file():
         return None
     data = json.loads(path.read_text())
-    if data.get("format") != fmt:
+    if not isinstance(data, dict) or data.get("format") != fmt:
         raise ValueError(f"{path}: not a {fmt} file")
     return data
 
@@ -100,12 +100,16 @@ def load_sweep(folder, allow_partial=False):
     records = []
     for path in sorted(folder.glob("*/sweep-run.json")):
         record = json.loads(path.read_text())
-        if record.get("format") != RUN_FORMAT or record.get("format_version") not in FORMATS:
+        if not isinstance(record, dict) or record.get("format") != RUN_FORMAT or record.get("format_version") not in FORMATS:
             raise ValueError(f"{path}: not a {RUN_FORMAT} version 1, 2 or 3 record")
         if record["outcome"]["class"] not in CLASSES or record["conditions"]["fault"]["kind"] not in FAULT_KINDS:
             raise ValueError(f"{path}: unknown outcome class or fault kind")
         if record["run_id"] != path.parent.name:
             raise ValueError(f"{path}: the record names run {record['run_id']!r}, not its folder (a copied record?)")
+        # json.loads accepts NaN, and a list with a NaN has no order: one such value would change the CEP silently.
+        touchdown = record["touchdown"]
+        if touchdown and not all(_finite(touchdown[key]) for key in ("east_err_m", "north_err_m")):
+            raise ValueError(f"{path}: the touchdown error is not a finite number")
         records.append(record)
     if not records:
         raise ValueError(f"no */sweep-run.json in {folder}")

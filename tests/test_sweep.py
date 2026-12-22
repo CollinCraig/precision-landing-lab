@@ -160,7 +160,13 @@ class SuiteTests(unittest.TestCase):
     def test_bad_suites_are_refused(self):
         data, _ = suite()
         for change in ({"seeds": [1, 1]}, {"seeds": []}, {"speedup": 50}, {"extra": 1},
-                       {"faults": dict(data["faults"], weights={"none": 1.0})}):
+                       {"faults": dict(data["faults"], weights={"none": 1.0})},
+                       {"faults": dict(data["faults"], weights={"none": 1.5, "stale_altitude": -0.5, "gps_glitch": 0,
+                                                                "gps_loss": 0})},
+                       # NaN passes json.loads, and a comparison with NaN is never true: no crash would ever count.
+                       {"scoring": dict(data["scoring"], crash_speed_mps=math.nan)},
+                       {"scoring": dict(data["scoring"], pad_radius_m=math.nan)},
+                       {"scoring": dict(data["scoring"], pad_radius_m=0)}):
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "s.json"
                 path.write_text(json.dumps(dict(data, **change)))
@@ -1591,13 +1597,20 @@ class RunTests(unittest.TestCase):
         # the empty folder is a temporary one, never lua/landing (the owner can have a script there).
         empty = tempfile.TemporaryDirectory()
         self.addCleanup(empty.cleanup)
-        for arguments in (["--seed", "1"], ["--limit", "0"], ["--lua", empty.name], ["--port", "80"]):
+        for arguments in (["--seed", "1"], ["--limit", "0"], ["--lua", empty.name], ["--port", "80"],
+                          ["--max-minutes", "nan"], ["--max-minutes", "inf"], ["--max-minutes", "0"]):
             done = subprocess.run([sys.executable, "-m", "lab.sweep", *arguments, "--out", str(self.out / "never")],
                                   cwd=ROOT, capture_output=True, text=True,
                                   env=dict(os.environ, SITL_SRC_DIR=empty.name,  # no SITL build to start
                                            XDG_RUNTIME_DIR=empty.name))
             self.assertEqual(done.returncode, 2, arguments)
             self.assertFalse((self.out / "never").exists())
+            self.assertNotIn("Traceback", done.stderr)
+        done = subprocess.run([sys.executable, "-m", "lab.sweep", "--limit", "1", "--out", empty.name], cwd=ROOT,
+                              capture_output=True, text=True, env=dict(os.environ, SITL_SRC_DIR=empty.name,
+                                                                       XDG_RUNTIME_DIR=empty.name))
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("never writes into an earlier one", done.stderr)
         self.assertEqual(os.listdir(empty.name), [], "no lock file: the argument check comes before the reservation")
 
 
