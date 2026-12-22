@@ -237,6 +237,61 @@ class WorldTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gw.parse_city(bad)
 
+    def build_with(self, change):
+        city = json.loads(self.raw.decode("utf-8"))
+        change(city["vertiport"])
+        return gw.build_world(gw.parse_city(city))
+
+    def deck(self, clearance, deck_height=None):
+        def change(v):
+            roof = next(b for b in self.city["buildings"] if b["id"] == v["building"])["height"]
+            v["deck_height"] = clearance if deck_height is None else deck_height
+            v["pad"]["z"] = roof + clearance
+        return self.build_with(change)
+
+    def test_deck_clearance_must_be_more_than_the_slab_thickness(self):
+        for clearance in (0.0, 0.29, 0.3):  # 0.3 is the slab thickness: the legs would have no length
+            with self.subTest(clearance=clearance):
+                with self.assertRaisesRegex(ValueError, r"= %s m\) .* slab thickness \(0\.3 m\)" % gw.num(clearance)):
+                    self.deck(clearance)
+        # pad.z sets the legs. It can differ from deck_height by 0.05 m, so deck_height alone is not enough.
+        with self.assertRaisesRegex(ValueError, r"= 0\.28 m\)"):
+            self.deck(0.28, deck_height=0.32)
+
+    def test_deck_clearance_just_above_the_slab_thickness_gives_legs(self):
+        pad = self.deck(0.31).find("world/model[@name='vertiport_pad']")
+        for i in range(4):
+            for kind in ("collision[@name='leg_%d_col']", "visual[@name='leg_%d']"):
+                size = floats(pad.find("link/" + kind % i + "/geometry/box/size").text)
+                self.assertAlmostEqual(size[2], 0.01, delta=TOL)
+
+    def test_vertiport_sizes_must_be_positive(self):
+        changes = {
+            "tlof": lambda v, x: v.update(tlof=x),
+            "net_width": lambda v, x: v.update(net_width=x),
+            "parapet.thickness": lambda v, x: v["parapet"].update(thickness=x),
+            "parapet.height": lambda v, x: v["parapet"].update(height=x),
+            "stair_tower.height": lambda v, x: v["stair_tower"].update(height=x),
+            "hvac[0].height": lambda v, x: v["hvac"][0].update(height=x),
+            "windsock.mast_height": lambda v, x: v["windsock"].update(mast_height=x),
+        }
+        for name, change in changes.items():
+            for value in (-0.1, 1e-9):  # 1e-9 is 0 in the SDF file
+                with self.subTest(name=name, value=value):
+                    with self.assertRaises(ValueError) as caught:
+                        self.build_with(lambda v: change(v, value))
+                    self.assertIn("vertiport.%s must be more than 0 m, got %s" % (name, value), str(caught.exception))
+
+    def test_parapet_walls_must_fit_on_the_roof(self):
+        host = next(b for b in self.city["buildings"] if b["id"] == self.city["vertiport"]["building"])
+        top = gw.building_tiers(host)[-1]
+        depth = top["y1"] - top["y0"]
+        for thickness in (depth / 2, depth / 2 + 1):
+            with self.subTest(thickness=thickness):
+                with self.assertRaisesRegex(ValueError, r"parapet\.thickness .* roof depth"):
+                    self.build_with(lambda v: v["parapet"].update(thickness=thickness))
+        self.build_with(lambda v: v["parapet"].update(thickness=depth / 2 - 0.1))
+
 
 if __name__ == "__main__":
     unittest.main()

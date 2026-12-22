@@ -433,8 +433,24 @@ def add_ground_and_streets(world, city):
                 ((f[0] + f[2]) / 2, (f[1] + f[3]) / 2, ch + 0.01, 0, 0, 0), "plaza", collision=False)
 
 
+def _positive(value, where):
+    """Refuse a size that the SDF file (6 decimals, see num) would give as zero or less."""
+    if not _is_num(value) or round(value, 6) <= 0:
+        raise ValueError("city.json: vertiport.%s must be more than 0 m, got %s" % (where, value))
+
+
 def add_vertiport(world, city):
     v = city["vertiport"]
+    _positive(v["tlof"], "tlof")  # parse_city makes sure that fato and safety_area are larger
+    _positive(v["net_width"], "net_width")
+    for key in ("thickness", "height"):
+        _positive(v["parapet"][key], "parapet." + key)
+    if v["stair_tower"]:
+        _positive(v["stair_tower"]["height"], "stair_tower.height")
+    for i, h in enumerate(v["hvac"]):
+        _positive(h["height"], "hvac[%d].height" % i)
+    if v["windsock"]:
+        _positive(v["windsock"]["mast_height"], "windsock.mast_height")
     pad = v["pad"]
     host = next(b for b in city["buildings"] if b["id"] == v["building"])
     roof_z = host["height"]
@@ -449,6 +465,9 @@ def add_vertiport(world, city):
     add_box(link, "deck", (sa, sa, slab), (0, 0, -slab / 2, 0, 0, 0), "deck")
     leg = 0.2
     leg_len = pad["z"] - roof_z - slab
+    if round(leg_len, 6) <= 0:  # the legs fill the gap below the slab, so an equal clearance leaves no leg
+        raise ValueError("city.json: the deck clearance (vertiport.pad.z - building height = %s m) must be more than "
+                         "the deck slab thickness (%s m)" % (num(pad["z"] - roof_z), num(slab)))
     for i, (sx, sy) in enumerate(((1, 1), (1, -1), (-1, 1), (-1, -1))):
         add_box(link, "leg_%d" % i, (leg, leg, leg_len),
                 (sx * (sa / 2 - leg), sy * (sa / 2 - leg), -slab - leg_len / 2, 0, 0, 0), "deck")
@@ -486,6 +505,9 @@ def add_vertiport(world, city):
     top = building_tiers(host)[-1]
     pt, ph = v["parapet"]["thickness"], v["parapet"]["height"]
     w, d = top["x1"] - top["x0"], top["y1"] - top["y0"]
+    if round(d - 2 * pt, 6) <= 0:  # the west and east walls fit between the south and north walls
+        raise ValueError("city.json: twice vertiport.parapet.thickness (%s m) must be less than the roof depth (%s m)"
+                         % (num(2 * pt), num(d)))
     cx, cy = (top["x0"] + top["x1"]) / 2, (top["y0"] + top["y1"]) / 2
     for name, size, px, py in (
             ("parapet_s", (w, pt), cx, top["y0"] + pt / 2), ("parapet_n", (w, pt), cx, top["y1"] - pt / 2),
