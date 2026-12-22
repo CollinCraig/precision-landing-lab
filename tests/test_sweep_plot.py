@@ -82,8 +82,9 @@ def format_2_record(index, scripts=None, guided_s=None, fault="none", actions=()
     return record
 
 
-def write_sweep(folder, records, not_run=(), plan=True, summary=True):
-    """Write made-up records with the plan and the summary that a sweep leaves."""
+def write_sweep(folder, records, not_run=(), plan=True, summary=True, digests=False):
+    """Write made-up records with the plan and the summary that a sweep leaves. `digests` adds what newer
+    sweeps write: the SHA-256 of each record file in the summary, and the promise of it in the plan."""
     folder = Path(folder)
     for record in records:
         path = folder / record["run_id"]
@@ -102,6 +103,15 @@ def write_sweep(folder, records, not_run=(), plan=True, summary=True):
              "counts": {cls: sum(1 for r in records if r["outcome"]["class"] == cls) for cls in CLASSES},
              "runs": [{"run_id": r["run_id"], "seed": r["seed"], "class": r["outcome"]["class"],
                        "radial_err_m": (r["touchdown"] or {}).get("radial_err_m")} for r in records]}))
+    if digests:
+        for name in ("sweep-plan.json", "sweep-summary.json"):
+            data = json.loads((folder / name).read_text())
+            if name == "sweep-plan.json":
+                data["record_digests"] = True
+            for run in data.get("runs", ()):
+                file = folder / run["run_id"] / "sweep-run.json"
+                run["record_sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
+            (folder / name).write_text(json.dumps(data))
     return records
 
 
@@ -129,10 +139,10 @@ class StatisticsTests(unittest.TestCase):
     def stats(self, folder=None, **options):
         return sweep_plot.statistics(*sweep_plot.load_sweep(folder or self.folder, **options))
 
-    def tables(self, folder):
+    def tables(self, folder, **options):
         out = Path(folder) / "plots"
         out.mkdir(exist_ok=True)
-        records, context = sweep_plot.load_sweep(folder)
+        records, context = sweep_plot.load_sweep(folder, **options)
         sweep_plot.write_tables(records, sweep_plot.statistics(records, context), out)
         with (out / "runs.csv").open() as stream:
             return (out / "summary.md").read_text(), list(csv.DictReader(stream))
@@ -346,6 +356,46 @@ class StatisticsTests(unittest.TestCase):
         self.edit(other_id, "sweep-summary.json", lambda summary: summary["runs"][0].update(run_id="SYNTHETIC-000-rerun"))
         self.refused(other_id, "the summary and the record of seed 0 disagree in \\['run_id'\\]")
 
+    def test_a_touchdown_that_moved_at_the_same_radius_is_refused_by_its_digest(self):
+        """(0.10, 0) becomes (0, 0.10): the radial error, the class and the counts stay the same, but the point
+        in the dispersion plot moves."""
+        records = [synthetic_record(i, 0.10, 0.0) for i in range(3)]
+
+        def move(folder):
+            self.edit(folder, "SYNTHETIC-001/sweep-run.json",
+                      lambda record: record["touchdown"].update(east_err_m=0.0, north_err_m=0.10))
+            return folder
+        new = self.tmp / "new"
+        write_sweep(new, records, digests=True)
+        self.assertEqual(self.stats(new)["runs"], 3)
+        self.refused(move(new), "the record of seed 1 .* changed after the sweep")
+        # A sweep from before the digests stays readable. Its summary cannot show such a move (docs/sweep.md).
+        old = self.tmp / "before-digests"
+        write_sweep(old, records)
+        self.assertEqual(self.stats(old)["runs"], 3)
+        self.assertEqual(self.stats(move(old))["points"][1][:2], (0.0, 0.10))
+
+    def test_any_changed_byte_of_a_record_is_refused_by_its_digest(self):
+        folder = self.tmp / "bytes"
+        write_sweep(folder, self.records, digests=True)
+        path = folder / "SYNTHETIC-004" / "sweep-run.json"
+        path.write_bytes(path.read_bytes() + b"\n")  # the same JSON value
+        self.refused(folder, "the record of seed 4 .* changed after the sweep")
+
+    def test_missing_record_digests_are_refused(self):
+        """A summary with digests for some runs only, and a summary without the digests that the plan promises."""
+        for promised in (True, False):
+            folder = self.tmp / f"some-{promised}"
+            write_sweep(folder, self.records, digests=True)
+            self.edit(folder, "sweep-plan.json", lambda plan: plan.update(record_digests=promised))
+            self.assertEqual(self.stats(folder)["runs"], 10)
+            self.edit(folder, "sweep-summary.json", lambda summary: summary["runs"][6].pop("record_sha256"))
+            self.refused(folder, "no record digest \\(record_sha256\\) for \\['SYNTHETIC-006'\\]")
+        none = self.tmp / "none"
+        write_sweep(none, self.records, digests=True)
+        self.edit(none, "sweep-summary.json", lambda summary: [run.pop("record_sha256") for run in summary["runs"]])
+        self.refused(none, "the plan of this sweep says that every run has one")
+
     def test_a_record_for_a_seed_that_was_not_run_is_refused(self):
         """B6, round 2: a seed is a reported run or a seed that was not run, never both."""
         folder = self.tmp / "not-run"
@@ -446,6 +496,33 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual((stats["runs"], stats["planned"], stats["missing"]), (4, 10, 6))
         self.assertIn("PARTIAL: 4 of 10", sweep_plot.headline(stats)[1])
         self.assertNotIn("PARTIAL", sweep_plot.headline(self.stats())[1])
+
+    def test_a_sweep_without_a_summary_is_unfinished_also_with_every_record(self):
+        """The sweep died after its last run and before its summary. Nothing is missing in the folder, so only
+        the absent summary shows it."""
+        self.assertEqual({row["sweep_complete"] for row in self.tables(self.folder)[1]}, {"yes"})
+        dead = self.tmp / "no-summary"
+        write_sweep(dead, self.records, summary=False)
+        self.refused(dead, "no sweep-summary.json: the sweep did not finish.*use --partial")
+        stats = self.stats(dead, allow_partial=True)
+        self.assertEqual((stats["runs"], stats["planned"], stats["missing"], stats["incomplete"]), (10, 10, 0, True))
+        title, sub = sweep_plot.headline(stats)  # both pictures print these two
+        self.assertIn("UNFINISHED SWEEP", title)
+        self.assertIn("PARTIAL: 10 of 10 planned runs have a record", sub)
+        summary, rows = self.tables(dead, allow_partial=True)
+        self.assertIn("UNFINISHED SWEEP", summary)
+        self.assertIn("PARTIAL: 10 of 10", summary)
+        self.assertEqual({row["sweep_complete"] for row in rows}, {"no"})
+        self.assertEqual(list(rows[0])[-1], "sweep_complete")
+        # Seeds that a finished sweep listed as not run: partial, not unfinished.
+        short = self.tmp / "not-run-rows"
+        write_sweep(short, self.records, not_run=[10])
+        self.assertNotIn("UNFINISHED", sweep_plot.headline(self.stats(short))[0])
+        self.assertEqual({row["sweep_complete"] for row in self.tables(short)[1]}, {"no"})
+        # A context without the flag (an older caller) is a finished sweep.
+        records, context = sweep_plot.load_sweep(self.folder)
+        del context["incomplete"]
+        self.assertFalse(sweep_plot.statistics(records, context)["incomplete"])
 
     def test_a_development_subset_is_labelled(self):
         """B4: five seeds of a 100-seed suite never read as the suite result."""
@@ -1054,6 +1131,15 @@ class StatisticsTests(unittest.TestCase):
         self.assertIn("CEP95 1.60 m", svg)
         self.assertIn("fault confirmed injected", svg)
         self.assertIn("SYNTHETIC FIXTURE DATA", (out / "failure-taxonomy.svg").read_text())
+
+    @unittest.skipUnless(HAS_MATPLOTLIB, "the pictures need matplotlib")
+    def test_the_pictures_of_an_unfinished_sweep_say_so(self):
+        (self.folder / "sweep-summary.json").unlink()
+        self.assertEqual(sweep_plot.main([str(self.folder), "--partial"]), 0)
+        for name in ("touchdown-dispersion.svg", "failure-taxonomy.svg"):
+            svg = (self.folder / "plots" / name).read_text()
+            self.assertIn("UNFINISHED SWEEP", svg, name)
+            self.assertIn("PARTIAL: 10 of 10", svg, name)
 
     @unittest.skipUnless(HAS_MATPLOTLIB, "the pictures need matplotlib")
     def test_a_sweep_without_any_touchdown_still_plots(self):

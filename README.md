@@ -12,7 +12,7 @@ It runs entirely in ArduPilot SITL. The controller gets the pad position from si
 
 - **Every run starts clean.** A sweep starts a fresh simulator for each seed. The seed alone decides the wind and the fault, and the suite file is pinned by SHA-256.
 - **Two independent sources.** Simulator truth gives the touchdown error. The autopilot's own dataflash log proves when a fault was on, and that a Lua script asked for a mode in flight.
-- **Missing evidence is never a pass.** The plotter refuses a sweep with a missing, repeated or replaced record. A run that cannot be credited to the script is reported apart.
+- **Missing evidence is never a pass.** The plotter refuses a sweep with a missing or repeated record. A new sweep's summary also holds the SHA-256 of every record, so a record that changed later is refused unless the summary was changed too. That catches mix-ups and accidental edits; it is not a signature. Older sweeps have no digests and get a weaker check ([docs/sweep.md](docs/sweep.md)). A run that cannot be credited to the script is reported apart.
 - **One reader for each simulator.** Port and instance locks stop two jobs from commanding the same vehicle.
 - **Wall power only.** A supervisor owns the simulator's process group and stops it when AC power is lost.
 

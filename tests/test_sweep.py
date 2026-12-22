@@ -5,6 +5,7 @@ a fake flight class returns a made-up observation, and hand-made telemetry value
 touchdown tracker. No number here is a flight result.
 """
 import copy
+import hashlib
 import io
 import json
 import math
@@ -194,10 +195,15 @@ class SuiteTests(unittest.TestCase):
             path.write_text(json.dumps(dict(data, version=99, mission=dict(data["mission"], pad_north_m=-20.5))))
             self.assertEqual(sweep.load_suite(path)[0]["mission"]["pad_north_m"], -20.5)  # south of home is fine
             # The longest name that passes gives a run ID of exactly 128 characters, the limit of the evidence writer.
-            fixed = len(sweep.run_name(dict(data, suite=""), "baseline", max(data["seeds"])))
+            # A real sweep adds its attempt token, so the limit counts it.
+            fixed = len(sweep.run_name(dict(data, suite=""), "baseline", max(data["seeds"]), "0" * 8))
             path.write_text(json.dumps(dict(data, suite="d" * (128 - fixed))))
-            longest = sweep.run_name(sweep.load_suite(path)[0], "baseline", max(data["seeds"]))
+            longest = sweep.run_name(sweep.load_suite(path)[0], "baseline", max(data["seeds"]), "0" * 8)
             self.assertEqual((len(longest), sweep.valid_run_id(longest)), (128, True))
+            # One character more fits without the token, and not in a sweep.
+            path.write_text(json.dumps(dict(data, suite="d" * (129 - fixed))))
+            with self.assertRaisesRegex(ValueError, "run ID of 129 characters"):
+                sweep.load_suite(path)
 
     def test_bad_suites_are_refused(self):
         data, _ = suite()
@@ -1213,6 +1219,13 @@ class RunTests(unittest.TestCase):
         data, identity = suite_and_id()
         return self.runner(process)(data, identity, seed, self.out, **options)
 
+    def only_record(self, folder, summary):
+        """The saved record of a sweep that flew one run, seed 5200 of the baseline."""
+        self.assertEqual(len(summary["runs"]), 1)
+        run_id = summary["runs"][0]["run_id"]
+        self.assertRegex(run_id, r"\Adev-sweep-v1-baseline-s5200-a[0-9a-f]{8}\Z")
+        return json.loads((folder / run_id / "sweep-run.json").read_text())
+
     def scripts(self, text="-- synthetic test file\n"):
         source = self.tmp / "my-scripts"
         source.mkdir(exist_ok=True)
@@ -1431,7 +1444,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(summary["counts"]["infrastructure"], 1)
         self.assertEqual(summary["not_run_seeds"], data["seeds"][1:4])
         self.assertIn("in use", summary["stopped_early"])
-        record = json.loads((self.tmp / "busy" / "dev-sweep-v1-baseline-s5200" / "sweep-run.json").read_text())
+        record = self.only_record(self.tmp / "busy", summary)
         self.assertTrue(record["port_busy"])
         self.assertIn("another SITL already sends", record["outcome"]["detail"])
 
@@ -1444,11 +1457,69 @@ class RunTests(unittest.TestCase):
         self.assertEqual((status, len(self.started)), (1, 1))
         self.assertEqual(summary["not_run_seeds"], data["seeds"][1:3])
         self.assertEqual(summary["stopped_early"], "SITL cleanup could not be confirmed")
-        record = json.loads((self.tmp / "cleanup" / "dev-sweep-v1-baseline-s5200" / "sweep-run.json").read_text())
+        record = self.only_record(self.tmp / "cleanup", summary)
         self.assertIn("exit status 5", record["cleanup_error"])
         self.assertEqual(record["teardown"], {"supervisor_exit": 5})
         self.assertEqual(record["outcome"]["class"], "infrastructure", "a landing with a doubtful teardown is not a result")
         self.assertFalse(record["schema1_success"])
+
+    def test_a_killed_supervisor_is_an_unconfirmed_cleanup_and_stops_the_sweep(self):
+        """A supervisor that a signal killed (a negative exit status) could not stop its simulator. The landing
+        that the run observed before is no result, and no other simulator may start."""
+        data, identity = suite_and_id()
+        for code in (-9, -15):
+            self.exit_code = code
+            self.started.clear()
+            out = self.tmp / f"killed{code}"
+            summary, status = sweep.sweep(data, identity, data["seeds"][:3], out, max_minutes=110,
+                                          say=lambda text: None, run=self.runner(), reserve=FakeReservation)
+            self.assertEqual((status, len(self.started)), (1, 1), code)
+            self.assertEqual(summary["not_run_seeds"], data["seeds"][1:3])
+            self.assertEqual(summary["stopped_early"], "SITL cleanup could not be confirmed")
+            self.assertEqual((summary["counts"]["landed_on_pad"], summary["counts"]["infrastructure"]), (0, 1))
+            record = self.only_record(out, summary)
+            self.assertIn(f"exit status {code}", record["cleanup_error"])
+            self.assertIn("leftover arducopter", record["cleanup_error"])
+            self.assertEqual((record["outcome"]["class"], record["schema1_success"]), ("infrastructure", False))
+            self.assertEqual(record["teardown"], {"supervisor_exit": code})
+
+    def test_a_supervisor_that_is_killed_during_the_run_is_an_unconfirmed_cleanup(self):
+        """The flight already stopped with an error, and the leftover simulator still has to stop the batch."""
+        for seed, code in ((5207, -9), (5206, -15)):
+            self.exit_code = code
+            record = self.run_one(seed=seed, process=FakeProcess(code=code))
+            self.assertEqual(record["outcome"]["class"], "infrastructure")
+            self.assertIn(f"exit status {code}", record["cleanup_error"] or "")
+
+    def test_two_sweeps_of_one_suite_never_share_a_run_id(self):
+        """Each sweep makes one attempt token. The plan holds it, and every run ID of the sweep ends with it."""
+        data, identity = suite_and_id()
+        found = []
+        for name in ("first", "second"):
+            out = self.tmp / name
+            summary, status = sweep.sweep(data, identity, data["seeds"][:2], out, max_minutes=110,
+                                          say=lambda text: None, run=self.runner(), reserve=FakeReservation)
+            self.assertEqual(status, 0)
+            attempt = json.loads((out / "sweep-plan.json").read_text())["attempt"]
+            self.assertRegex(attempt, r"\A[0-9a-f]{8}\Z")
+            ids = [run["run_id"] for run in summary["runs"]]
+            self.assertEqual(ids, [f"dev-sweep-v1-baseline-s{seed}-a{attempt}" for seed in (5200, 5201)])
+            for run_id in ids:  # the folder, the record and the schema-1 files name the same run
+                for file in ("sweep-run.json", "manifest.json", "result.json"):
+                    self.assertEqual(json.loads((out / run_id / file).read_text())["run_id"], run_id)
+            found += ids
+        self.assertEqual(len(set(found)), 4, found)
+
+    def test_the_summary_holds_the_digest_of_every_record_file(self):
+        data, identity = suite_and_id()
+        out = self.tmp / "digests"
+        summary, _ = sweep.sweep(data, identity, data["seeds"][:3], out, max_minutes=110, say=lambda text: None,
+                                 run=self.runner(), reserve=FakeReservation)
+        self.assertIs(json.loads((out / "sweep-plan.json").read_text())["record_digests"], True)
+        self.assertEqual(len(summary["runs"]), 3)
+        for run in summary["runs"]:
+            data_on_disk = (out / run["run_id"] / "sweep-run.json").read_bytes()
+            self.assertEqual(run["record_sha256"], hashlib.sha256(data_on_disk).hexdigest())
 
     def test_power_loss_seen_at_teardown_stops_the_sweep(self):
         """B7: exit status 4 (AC lost) or 3 (power refused) at teardown is an infrastructure cause."""
@@ -1461,7 +1532,7 @@ class RunTests(unittest.TestCase):
             self.assertEqual((status, len(self.started)), (1, 1))
             self.assertEqual(summary["counts"]["infrastructure"], 1)
             self.assertEqual(summary["stopped_early"], "wall power was refused or lost")
-            record = json.loads((self.tmp / f"power-{code}" / "dev-sweep-v1-baseline-s5200" / "sweep-run.json").read_text())
+            record = self.only_record(self.tmp / f"power-{code}", summary)
             self.assertIn(name, record["outcome"]["detail"])
             self.assertIsNone(record["cleanup_error"])
 

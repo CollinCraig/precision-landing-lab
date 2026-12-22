@@ -21,6 +21,7 @@ import math
 import os
 import random
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -41,6 +42,7 @@ REGISTRY = REPO / "evals" / "suites" / "registered.json"
 # fault_exposure.duration, vehicle_log). Format 2 records are still read by the plotter.
 RUN_FORMAT, RUN_FORMAT_VERSION = "pll-sweep-run", 3
 SUMMARY_FORMAT, PLAN_FORMAT = "pll-sweep-summary", "pll-sweep-plan"
+ATTEMPT_CHARS = 8  # hexadecimal characters of the attempt token that a sweep adds to its run IDs
 SNAPSHOT = "lua-snapshot"  # the sweep-owned copy of the Lua inputs, inside the sweep folder
 PROTECTED = [REPO / "lua" / "landing"]  # the owner's folder: the platform never writes inside it
 FAULT_KINDS = ("none", "stale_altitude", "gps_glitch", "gps_loss")  # the order is part of the suite contract
@@ -65,9 +67,10 @@ def _number(value, low=0.0):
     return type(value) in (int, float) and low <= value <= 1e6
 
 
-def run_name(suite, arm, seed):
-    """The run ID of one seed. It must pass lab.link.valid_run_id, which load_suite checks."""
-    return f"{suite['suite']}-v{suite['version']}-{arm}-s{seed}"
+def run_name(suite, arm, seed, attempt=None):
+    """The run ID of one seed. It must pass lab.link.valid_run_id, which load_suite checks. A sweep gives its
+    attempt token, so two sweeps of one suite never share a run ID. Without it, the suite, arm and seed decide."""
+    return f"{suite['suite']}-v{suite['version']}-{arm}-s{seed}" + ("" if attempt is None else f"-a{attempt}")
 
 
 def load_suite(path):
@@ -97,7 +100,8 @@ def load_suite(path):
     if not isinstance(seeds, list) or not seeds or any(type(s) is not int or not 0 <= s < 2**63 for s in seeds) \
             or len(set(seeds)) != len(seeds):
         raise ValueError("seeds must be distinct non-negative integers")
-    longest = run_name(suite, "baseline", max(seeds))  # the longer arm name and the seed with the most digits
+    # The longer arm name, the seed with the most digits and the attempt token that every sweep adds.
+    longest = run_name(suite, "baseline", max(seeds), "0" * ATTEMPT_CHARS)
     if not valid_run_id(longest):
         raise ValueError(f"the suite name and version make a run ID of {len(longest)} characters. The limit is 128")
     weights = suite["faults"]["weights"]
@@ -367,9 +371,14 @@ def stop_sitl(process):
             process.send_signal(sig)
 
 
+def json_bytes(value):
+    """The exact bytes that write_json puts in a file. The record digests of the summary use them too."""
+    return (json.dumps(value, indent=1, allow_nan=False) + "\n").encode()
+
+
 def write_json(path, value):
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(value, indent=1, allow_nan=False) + "\n")
+    tmp.write_bytes(json_bytes(value))
     os.replace(tmp, path)
 
 
@@ -386,17 +395,18 @@ def quiet_port(mav, seconds=0.5, clock=time.monotonic, sleep=time.sleep):
 
 def run_one(suite, suite_id, seed, out, *, reservation, scripts=None, container=None, port=14550,
             stopping=lambda: False, version=None, git=None, start=start_sitl, stop=stop_sitl,
-            connect=sweep_flight.open_mav, flight_class=sweep_flight.Flight):
+            connect=sweep_flight.open_mav, flight_class=sweep_flight.Flight, attempt=None):
     """Run one seed. Return its sweep-run record (also written to <out>/<run_id>/sweep-run.json).
 
     `reservation` is the held port reservation of the sweep (lab.endpoint.Reservation): no socket is
     opened without it. `scripts` is the staged Lua snapshot of the sweep (stage_lua), or None.
+    `attempt` is the token of the sweep, a part of the run ID (run_name).
     """
     if reservation is None:
         raise ValueError("run_one needs the held port reservation of the sweep")
     cond = conditions(suite, seed)
     arm = "scripts" if scripts else "baseline"
-    run_id = run_name(suite, arm, seed)
+    run_id = run_name(suite, arm, seed, attempt)
     metadata = dict(run_id=run_id, seed=seed,
                     scenario={"name": f"{suite['suite']}-v{suite['version']}-{arm}"},
                     mode="truth", input_sources=["runner", "autopilot", "truth"],
@@ -454,6 +464,9 @@ def run_one(suite, suite_id, seed, out, *, reservation, scripts=None, container=
         if exit_code == CLEANUP_FAILED:
             cleanup_error = ("the supervisor could not confirm that its SITL process group stopped "
                              f"(exit status {CLEANUP_FAILED}). Check for a leftover arducopter before another start")
+        elif exit_code is not None and exit_code < 0:  # killed by a signal, during the run or at teardown
+            cleanup_error = (f"the supervisor was killed by signal {-exit_code} (exit status {exit_code}), so nothing "
+                             "confirms that its SITL stopped. Check for a leftover arducopter before another start")
         if scripts and hash_tree(scripts["path"]) != scripts["files"]:
             cleanup_error = (cleanup_error or "") + " The staged Lua scripts changed during the run."
         if cleanup_error:
@@ -529,10 +542,12 @@ def summarize(suite_id, plan, records, not_run, started_unix, wall_s, git):
             "on_pad_rate": None if not flown else round(counts["landed_on_pad"] / flown, 4),
             "on_pad_wilson95": None if interval is None else [round(interval[0], 4), round(interval[1], 4)],
             "not_run_seeds": not_run,
+            # record_sha256: the digest of the exact bytes of <run_id>/sweep-run.json. The plotter compares it.
             "runs": [{"run_id": r["run_id"], "seed": r["seed"], "class": r["outcome"]["class"],
                       "controller": r["controller"]["kind"],
                       "fault": r["conditions"]["fault"]["kind"], "fault_injected": r["fault_exposure"]["injected"],
-                      "radial_err_m": None if r["touchdown"] is None else r["touchdown"]["radial_err_m"]}
+                      "radial_err_m": None if r["touchdown"] is None else r["touchdown"]["radial_err_m"],
+                      "record_sha256": hashlib.sha256(json_bytes(r)).hexdigest()}
                      for r in records]}
 
 
@@ -543,6 +558,7 @@ def sweep(suite, suite_id, seeds, out, *, max_minutes, lua=None, container=None,
     Order: reserve the port (before any socket, folder or SITL), make the sweep folder, copy the Lua
     inputs, write sweep-plan.json, then fly. The plan is on disk before the first flight, so a sweep
     that dies still shows which seeds were planned and which seeds of the suite were left out.
+    Each sweep makes one attempt token, writes it in the plan and adds it to every run ID.
     """
     out = Path(out)
     refuse_protected(out, "the sweep folder")
@@ -556,8 +572,10 @@ def sweep(suite, suite_id, seeds, out, *, max_minutes, lua=None, container=None,
         began, started_unix = clock(), int(time.time())
         git = provenance()
         seeds = list(seeds)
+        attempt = secrets.token_hex(ATTEMPT_CHARS // 2)
         plan = {"format": PLAN_FORMAT, "format_version": 1, "run_format_version": RUN_FORMAT_VERSION,
-                "suite": suite_id,
+                "suite": suite_id, "attempt": attempt,
+                "record_digests": True,  # the summary of this sweep must hold record_sha256 for every run
                 "selection": {"kind": "full" if seeds == list(suite["seeds"]) else "subset", "how": how, "seeds": seeds,
                               "excluded_seeds": [s for s in suite["seeds"] if s not in seeds]},
                 "arm": "scripts" if scripts else "baseline",
@@ -578,7 +596,7 @@ def sweep(suite, suite_id, seeds, out, *, max_minutes, lua=None, container=None,
                 break
             try:
                 record = run(suite, suite_id, seed, out, reservation=reservation, scripts=scripts, container=container,
-                             port=port, stopping=lambda: bool(stop_flag), git=git)
+                             port=port, stopping=lambda: bool(stop_flag), git=git, attempt=attempt)
             except Exception as exc:  # a setup failure (no binary, a full disk): keep the account of the sweep
                 why_stopped = f"seed {seed} could not be set up: {type(exc).__name__}: {exc}"
                 not_run = seeds[index - 1:]

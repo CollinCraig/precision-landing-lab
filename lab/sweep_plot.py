@@ -15,6 +15,7 @@ pictures need matplotlib (it is in requirements-m1.lock).
 """
 import argparse
 import csv
+import hashlib
 import json
 import math
 import sys
@@ -89,17 +90,20 @@ def load_sweep(folder, allow_partial=False):
     the sweep's plan (sweep-plan.json) and summary (sweep-summary.json): every run that the sweep
     reported must have its record, and no record may be outside the plan. The outcome counts are
     counted again from the records, and a summary that disagrees with them (in a count, or in the
-    seed, run ID and class of one run) is refused. Format 2 and 3 records need the plan and its
+    seed, run ID and class of one run) is refused. When the summary holds the SHA-256 of each record
+    file, the files must have it (_check_digests). Format 2 and 3 records need the plan and its
     digest: they must have the arm, script hashes and plan digest of sweep-plan.json, and a folder
     without that plan identity is refused (B6). Seeds that the sweep itself listed as not run make
     the output PARTIAL, and the output says so. That list is checked like the records: every seed in
     it must be a planned seed, once. A folder whose sweep died before its summary is refused unless
-    `allow_partial` is set.
+    `allow_partial` is set, also when every planned run has a record. The context then says
+    `incomplete`, and every output says that the sweep did not finish.
     """
     folder = Path(folder)
-    records = []
+    records, digests = [], {}
     for path in sorted(folder.glob("*/sweep-run.json")):
-        record = json.loads(path.read_text())
+        data = path.read_bytes()  # the digest and the record come from the same bytes
+        record = json.loads(data)
         if not isinstance(record, dict) or record.get("format") != RUN_FORMAT or record.get("format_version") not in FORMATS:
             raise ValueError(f"{path}: not a {RUN_FORMAT} version 1, 2 or 3 record")
         if record["outcome"]["class"] not in CLASSES or record["conditions"]["fault"]["kind"] not in FAULT_KINDS:
@@ -107,6 +111,7 @@ def load_sweep(folder, allow_partial=False):
         if record["run_id"] != path.parent.name:
             raise ValueError(f"{path}: the record names run {record['run_id']!r}, not its folder (a copied record?)")
         _check_touchdown(path, record)
+        digests[record["run_id"]] = hashlib.sha256(data).hexdigest()
         records.append(record)
     if not records:
         raise ValueError(f"no */sweep-run.json in {folder}")
@@ -169,8 +174,13 @@ def load_sweep(folder, allow_partial=False):
         raise ValueError(f"missing records: planned seeds {unexplained} have no record and the sweep did not list "
                          "them as not run" + ("" if summary else ". The sweep has no summary (it did not finish); "
                                               "use --partial to plot what exists, labelled as partial"))
+    if summary is None and not allow_partial:
+        raise ValueError(f"{folder} has no sweep-summary.json: the sweep did not finish, so its records were never "
+                         "checked against a summary. Every planned run has a record; use --partial to plot them, "
+                         "labelled as partial")
     if summary is not None:
         _reconcile(records, summary, not_run)
+        _check_digests(digests, summary, plan)
     if version >= 2:
         _match_plan(records, plan)
     _check_landing_classes(records)
@@ -178,7 +188,7 @@ def load_sweep(folder, allow_partial=False):
         _apply_rules(folder, record)
     in_suite = plan["suite"].get("seeds_in_suite") if plan else None
     registered = _registered_seed_count(suite)
-    context = {"planned": len(planned), "missing": len(planned) - len(records),
+    context = {"planned": len(planned), "missing": len(planned) - len(records), "incomplete": summary is None,
                "seeds_in_suite": in_suite or registered,
                "suite_registered": registered is not None,
                "evidence": _evidence(folder, records)}
@@ -230,9 +240,9 @@ def _reconcile(records, summary, not_run):
     A seed is either a reported run or a seed that the sweep listed as not run, never both. Each
     reported run must agree with its record in seed, run ID, outcome class and radial touchdown error
     (and in controller and fault where the summary has them). Every format of the summary holds the
-    radial error of each run (null without a touchdown), so a summary without it is refused. A record
-    that was replaced under the same seed and run ID changes the counts, and the counts then
-    disagree with the summary.
+    radial error of each run (null without a touchdown), so a summary without it is refused. These checks
+    see only those fields: a touchdown that moved to another point at the same radius passes them. Only
+    the record digests of newer summaries show that (_check_digests).
     """
     reported = {run["seed"]: run for run in summary["runs"]}
     if len(reported) != len(summary["runs"]):
@@ -263,6 +273,28 @@ def _reconcile(records, summary, not_run):
         raise ValueError("the outcome counts of the summary disagree with the run records: the summary says "
                          f"{ {k: v for k, v in summary['counts'].items() if v} }, the records give "
                          f"{ {k: v for k, v in counts.items() if v} }")
+
+
+def _check_digests(digests, summary, plan):
+    """Raise ValueError unless every record file has the SHA-256 that the summary gives for it (`digests`
+    holds the SHA-256 of each file as it was read, by run ID).
+
+    This shows any change to a record after the sweep, as long as the summary was not changed too. It is
+    a check against mix-ups and accidental edits, not a signature. Sweeps from before the digests have
+    none and stay readable. A summary with digests for only some runs is refused, and so is one without
+    digests when the plan of the sweep says that it has them (record_digests)."""
+    without = sorted(run["run_id"] for run in summary["runs"] if "record_sha256" not in run)
+    if len(without) == len(summary["runs"]) and not (plan or {}).get("record_digests"):
+        return
+    if without:
+        raise ValueError(f"the summary has no record digest (record_sha256) for {without}, but "
+                         + ("the plan of this sweep says that every run has one" if (plan or {}).get("record_digests")
+                            else "it has one for other runs"))
+    for run in summary["runs"]:
+        if run["record_sha256"] != digests[run["run_id"]]:
+            raise ValueError(f"the record of seed {run['seed']} ({run['run_id']}/sweep-run.json) changed after the "
+                             f"sweep: its SHA-256 is {digests[run['run_id']]}, the summary says "
+                             f"{run['record_sha256']}")
 
 
 def _match_plan(records, plan):
@@ -686,6 +718,7 @@ def statistics(records, context=None):
             "suite": f"{records[0]['suite']['name']} v{records[0]['suite']['version']}",
             "suite_sha256": records[0]["suite"]["sha256"],
             "planned": context["planned"], "missing": context["missing"],
+            "incomplete": context.get("incomplete", False),  # the sweep has no summary: it did not finish
             "seeds_in_suite": context["seeds_in_suite"], "suite_registered": context["suite_registered"],
             "evidence": context["evidence"],
             "synthetic": any(r.get("synthetic") for r in records)}
@@ -713,8 +746,10 @@ def controller_label(stats):
 
 def headline(stats):
     mark = "SYNTHETIC FIXTURE DATA, not a flight result. " if stats["synthetic"] else ""
+    if stats["incomplete"]:  # first in the title: a long title can run out of the picture
+        mark += "UNFINISHED SWEEP (it has no summary). "
     sub = f"suite {stats['suite']}, {stats['runs']} runs"
-    if stats["missing"]:
+    if stats["missing"] or stats["incomplete"]:
         sub = f"PARTIAL: {stats['runs']} of {stats['planned']} planned runs have a record. " + sub
     if stats["seeds_in_suite"] and stats["planned"] < stats["seeds_in_suite"]:
         sub += f" (development subset: {stats['planned']} of the {stats['seeds_in_suite']} seeds of the suite)"
@@ -842,8 +877,9 @@ def write_tables(records, stats, out):
                          "touchdown_speed_mps", "detail", "controller", "suite", "suite_sha256", "evidence",
                          "synthetic", "fault_duration_status", "fault_duration_s", "fault_duration_at_least_s",
                          "fault_duration_at_most_s", "fault_duration_assigned_s", "fault_evidence",
-                         "controller_evidence"])
+                         "controller_evidence", "sweep_complete"])
         old = "not_recorded_format_1"
+        whole = "no" if stats["incomplete"] or stats["missing"] else "yes"
         for r in records:
             t, wind = r["touchdown"] or {}, r["conditions"]["wind"]
             exposure = r["shown"]["exposure"] or {"injected": old, "complete": old, "evidence": old, "duration": {
@@ -858,7 +894,7 @@ def write_tables(records, stats, out):
                              duration["status"]]
                             + ["" if duration[key] is None else duration[key]
                                for key in ("seconds", "at_least_s", "at_most_s", "assigned_s")]
-                            + [exposure["evidence"], f"{r['shown']['source']}: {r['shown']['detail']}"])
+                            + [exposure["evidence"], f"{r['shown']['source']}: {r['shown']['detail']}", whole])
 
 
 def _style(ax):

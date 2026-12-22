@@ -78,7 +78,7 @@ A correct abort (target lost, low confidence, pad occupied) is recorded separate
 
 ## Evaluation rules
 
-- Every planned seed is counted. The plotter refuses a sweep with a missing, repeated or replaced record.
+- Every planned seed is counted. The plotter refuses a sweep with a missing or repeated record, and a record that no longer has the SHA-256 in the summary of its sweep (new sweeps only, see `docs/sweep.md`).
 - Development seeds and held-out evaluation seeds stay separate. `dev-sweep-v1` is a development suite.
 - A suite is registered by hash before it flies. A changed file needs a new version.
 - A run counts for a controller only when the vehicle's own log shows that a script requested a mode in flight.

@@ -49,7 +49,7 @@ Before the first run, the sweep reserves its UDP port, makes the sweep folder, c
 - records the true touchdown point from simulator truth (`SIM_STATE`), then waits for the disarm;
 - stops the simulator by signalling only the supervisor it started, reads the supervisor's exit status, and writes the run folder.
 
-The sweep stops, and starts no further simulator, when the port is busy, when the supervisor cannot confirm that its simulator stopped (exit status 5), or when wall power was refused or lost.
+The sweep stops, and starts no further simulator, when the port is busy, when the supervisor cannot confirm that its simulator stopped (exit status 5), when a signal killed the supervisor (a negative exit status, for example -9), or when wall power was refused or lost. A killed supervisor cannot stop its simulator, so the run is an `infrastructure` failure, also when it had already landed. Check for a leftover `arducopter` before the next start.
 
 **Three uses of simulator truth.** The sweep is not blind to truth, also not on the baseline:
 
@@ -105,9 +105,10 @@ In the 100 registered seeds the draw gives 33 runs without a fault, 24 with stal
 `evals/suites/registered.json` freezes it with two digests: the SHA-256 of the suite file, and a digest of the whole ordered list of every seed with its wind and fault. The second digest also freezes the code that draws the conditions. The sweep computes both before it runs.
 
 - A suite whose name and version are registered must match both digests. If the file or the draw changed, the sweep refuses to run. Make `dev-sweep-v2.json` and register it.
-- The sweep checks the shape and every number of the file before it reserves the port. A missing section, a value that is not finite, a range in the wrong order, or a name or version that gives no valid run ID (letters, digits, hyphens and underscores, 128 characters at most) is a usage error (exit status 2).
+- The sweep checks the shape and every number of the file before it reserves the port. A missing section, a value that is not finite, a range in the wrong order, or a name or version that gives no valid run ID (letters, digits, hyphens and underscores, 128 characters at most, with the attempt token below) is a usage error (exit status 2).
 - A suite that is not registered runs only with `--allow-unregistered`, and every record then says "not registered".
 - `sweep-plan.json` is written before the first flight. It holds the suite identity, the selected seeds, the option that selected them and the seeds of the suite that were left out. A one-seed run therefore cannot pass as the suite.
+- Each sweep also makes one random attempt token (8 hexadecimal characters). `sweep-plan.json` holds it as `attempt`, and every run ID ends with it: `<suite>-v<version>-<arm>-s<seed>-a<token>`. Two sweeps of the same seeds therefore never share a run ID. Older sweeps have run IDs without a token, and the plotter still reads them.
 - Every seed counts. A seed that didn't run is listed in `sweep-summary.json` under `not_run_seeds`.
 - The scoring code has a version too: the record format. Records of two formats are never counted in one table.
 - The plan asks for TOML suite files; this one is JSON because the WSL Python (3.10) has no TOML reader. The format can change with the next suite.
@@ -120,7 +121,7 @@ In the 100 registered seeds the draw gives 33 runs without a fault, 24 with stal
 
 ## Results
 
-The sweep folder holds `sweep-plan.json` (written first), `sweep-summary.json` (written last), `lua-snapshot/` (the read-only copies of the scripts, only with `--lua`) and one folder for each run:
+The sweep folder holds `sweep-plan.json` (written first), `sweep-summary.json` (written last), `lua-snapshot/` (the read-only copies of the scripts, only with `--lua`) and one folder for each run, named by its run ID:
 
 | File | Content |
 |---|---|
@@ -148,6 +149,8 @@ The sweep folder holds `sweep-plan.json` (written first), `sweep-summary.json` (
   - `complete` is true only when the duration is `measured` and within 0.2 s of the assigned one. In the 63 runs of the first baseline sweep whose fault ended in flight, the logged duration differed from the assigned one by -0.04 to +0.09 s.
 
 Format 2 records (2026-11-29, before this change) gave `lua` to any run with scripts in which GUIDED was seen, and called a fault `complete` when both replies came. The plotter does not repeat either claim: it reads the vehicle log in each run folder and applies the rules above (see "The plots"). Format 1 records (the first sweeps of 2026-11-29) have no `fault_exposure` and no takeover evidence. The plotter still reads them and says what they cannot show.
+
+`sweep-summary.json` lists every run with its run ID, seed, class, controller, fault, radial error and `record_sha256`, the SHA-256 of the exact bytes of its `sweep-run.json`. `"record_digests": true` in `sweep-plan.json` says that the summary must have these digests.
 
 Schema 1 has no fields for conditions or landing error, and its rules say that new evidence needs a new schema, not extra fields. So the sweep leaves schema 1 alone and writes its own versioned record beside it (D-051). In `result.json`, `success` is true only for `landed_on_pad`. Schema 1 also has no failure code for a flight outcome, so `timeout` maps to `timeout`, `not_armed` to `readiness_failed`, an infrastructure failure to its own code, and every other class to `mission_exception` with the class named in the detail. `sweep-run.json` is the record to read. Result format v2 (D-049) is the place to merge the two.
 
@@ -179,14 +182,15 @@ The touchdown is the first truth sample below 0.10 m after the vehicle was airbo
 
 - `touchdown-dispersion.png` and `.svg`: every true touchdown point relative to the pad centre, coloured and shaped by fault, with the pad circle and two CEP circles. When some touchdowns are far from the pad, a second panel shows the area near the pad and says how many points are outside it.
 - `failure-taxonomy.png` and `.svg`: the number of runs in each outcome class, split by fault.
-- `summary.md` and `runs.csv`: the same numbers as text, with one row for every run. Each CSV row also carries the suite and its hash, the controller attribution, the evidence designation and the synthetic marker, so a row that leaves the folder still says what it is.
+- `summary.md` and `runs.csv`: the same numbers as text, with one row for every run. Each CSV row also carries the suite and its hash, the controller attribution, the evidence designation, the synthetic marker and, in the last column, `sweep_complete`, so a row that leaves the folder still says what it is. `sweep_complete` is `yes` when the sweep wrote its summary and every planned run has a record, and `no` otherwise.
 
 **The plotter checks the folder first.** It compares the records with `sweep-plan.json` and `sweep-summary.json` and stops, with exit status 2 and no output, when:
 
 - a run that the sweep reported has no record (a deleted failed run would raise the rate);
 - two records have the same seed, a record is not in its own run folder, or a record is outside the plan;
 - the records differ in suite (name, version or file hash), pad, supplied scripts or record format;
-- the summary disagrees with the records. The plotter counts the outcome classes again from the records and compares them with the counts of the summary. It also compares the seed, the run ID, the class and the radial touchdown error of every reported run with its record. A record that was replaced under the same seed and run ID does not pass;
+- the summary disagrees with the records. The plotter counts the outcome classes again from the records and compares them with the counts of the summary. It also compares the seed, the run ID, the class and the radial touchdown error of every reported run with its record. It compares the controller and the fault too when the summary has them;
+- a record file does not have the SHA-256 that the summary gives for it, the summary has digests for only some runs, or it has none and the plan says that it must (see "What the record digests prove");
 - a landing has no touchdown, a touchdown value is missing or not a finite number, the summary leaves out the radial error of a run, the radial error is not the distance of the touchdown coordinates, or a landing class disagrees with the pad radius;
 - a seed is both a reported run (or a record) and a seed that the sweep listed as not run, or a record is not in the summary;
 - the list of not-run seeds holds a seed that the plan never held, or the same seed twice (the plan itself may not repeat a seed either);
@@ -197,7 +201,9 @@ The touchdown is the first truth sample below 0.10 m after the vehicle was airbo
 
 Format 1 folders have no plan file, so they are checked against their summary only.
 
-Seeds that the sweep itself listed as not run make the output "PARTIAL: n of m planned runs have a record". A sweep that died before its summary plots only with `--partial`, with the same label. A development subset is labelled with its share of the suite.
+**What the record digests prove.** The summary of a new sweep holds the SHA-256 of every record file, so any change to a record after the sweep is detected as long as the summary was not changed too. That is a check against mix-ups and accidental edits, not a signature. Someone who changes a record and its digest in the summary passes the check. Older summaries have no digests. Their records are checked only for seed, run ID, class, controller, fault, radial error and counts, so a touchdown that moved to another point at the same radius, for example from (0.10, 0) to (0, 0.10), is not seen there. An unfinished sweep has no summary, so its records have no digest to check either.
+
+Seeds that the sweep itself listed as not run make the output "PARTIAL: n of m planned runs have a record". A sweep that died before its summary plots only with `--partial`, also when every planned run has a record. Its tables and pictures then start with "UNFINISHED SWEEP" and also say "PARTIAL", and `sweep_complete` is `no` in `runs.csv`. A development subset is labelled with its share of the suite.
 
 **Faults.** A format 2 or format 3 run is in a fault column only when the injection is `confirmed`. A run whose assigned fault was not confirmed is in the column "assigned, not confirmed injected". `summary.md` adds a table for each fault: runs assigned, confirmed injected, duration measured (switch-on and switch-off in the vehicle log), flight ended during the fault, duration only bounded, and measured within 0.2 s of the assigned duration. Compare faults only over the confirmed runs. `runs.csv` has the duration of each run with its status, its bounds and the assigned value.
 
