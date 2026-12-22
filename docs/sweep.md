@@ -105,7 +105,7 @@ In the 100 registered seeds the draw gives 33 runs without a fault, 24 with stal
 `evals/suites/registered.json` freezes it with two digests: the SHA-256 of the suite file, and a digest of the whole ordered list of every seed with its wind and fault. The second digest also freezes the code that draws the conditions. The sweep computes both before it runs.
 
 - A suite whose name and version are registered must match both digests. If the file or the draw changed, the sweep refuses to run. Make `dev-sweep-v2.json` and register it.
-- The sweep checks the shape and every number of the file before it reserves the port. A missing section, a value that is not finite or a range in the wrong order is a usage error (exit status 2).
+- The sweep checks the shape and every number of the file before it reserves the port. A missing section, a value that is not finite, a range in the wrong order, or a name or version that gives no valid run ID (letters, digits, hyphens and underscores, 128 characters at most) is a usage error (exit status 2).
 - A suite that is not registered runs only with `--allow-unregistered`, and every record then says "not registered".
 - `sweep-plan.json` is written before the first flight. It holds the suite identity, the selected seeds, the option that selected them and the seeds of the suite that were left out. A one-seed run therefore cannot pass as the suite.
 - Every seed counts. A seed that didn't run is listed in `sweep-summary.json` under `not_run_seeds`.
@@ -187,7 +187,7 @@ The touchdown is the first truth sample below 0.10 m after the vehicle was airbo
 - two records have the same seed, a record is not in its own run folder, or a record is outside the plan;
 - the records differ in suite (name, version or file hash), pad, supplied scripts or record format;
 - the summary disagrees with the records. The plotter counts the outcome classes again from the records and compares them with the counts of the summary. It also compares the seed, the run ID, the class and the radial touchdown error of every reported run with its record. A record that was replaced under the same seed and run ID does not pass;
-- a landing has no touchdown, a touchdown value is not a finite number, the radial error is not the distance of the touchdown coordinates, or a landing class disagrees with the pad radius;
+- a landing has no touchdown, a touchdown value is missing or not a finite number, the summary leaves out the radial error of a run, the radial error is not the distance of the touchdown coordinates, or a landing class disagrees with the pad radius;
 - a seed is both a reported run (or a record) and a seed that the sweep listed as not run, or a record is not in the summary;
 - the list of not-run seeds holds a seed that the plan never held, or the same seed twice (the plan itself may not repeat a seed either);
 - a format 2 or format 3 record has another arm, other script hashes or another plan digest than `sweep-plan.json`;

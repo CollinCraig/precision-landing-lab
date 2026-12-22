@@ -167,7 +167,9 @@ class SuiteTests(unittest.TestCase):
         def nested(section, **change):
             return {section: dict(data[section], **change)}
         changes = [{section: None} for section in ("limits", "mission", "scoring", "wind", "faults", "seeds", "suite")]
-        changes += [{"seeds": [[1]]}, {"suite": "../outside"}, {"version": "1"}, nested("faults", weights=None),
+        changes += [{"seeds": [[1]]}, {"suite": "../outside"}, {"version": "1"},
+                    {"suite": "dev.v2"}, {"suite": "d" * 120}, {"version": 10 ** 130},  # no valid run ID (lab/link.py)
+                    {"ardupilot": "Copter" * 200}, nested("faults", weights=None),
                     nested("limits", run_wall_s="240"), nested("limits", flight_sim_s=math.nan),
                     nested("mission", takeoff_alt_m=0), nested("mission", hold_s=None),
                     nested("scoring", pad_radius_m=True), nested("scoring", crash_speed_mps=10 ** 400)]
@@ -191,6 +193,11 @@ class SuiteTests(unittest.TestCase):
                     started.assert_not_called()  # the reservation is the first step of sweep.sweep()
             path.write_text(json.dumps(dict(data, version=99, mission=dict(data["mission"], pad_north_m=-20.5))))
             self.assertEqual(sweep.load_suite(path)[0]["mission"]["pad_north_m"], -20.5)  # south of home is fine
+            # The longest name that passes gives a run ID of exactly 128 characters, the limit of the evidence writer.
+            fixed = len(sweep.run_name(dict(data, suite=""), "baseline", max(data["seeds"])))
+            path.write_text(json.dumps(dict(data, suite="d" * (128 - fixed))))
+            longest = sweep.run_name(sweep.load_suite(path)[0], "baseline", max(data["seeds"]))
+            self.assertEqual((len(longest), sweep.valid_run_id(longest)), (128, True))
 
     def test_bad_suites_are_refused(self):
         data, _ = suite()

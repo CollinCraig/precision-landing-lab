@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 from .endpoint import Reservation
-from .link import CODES, EQUIPMENT_HOST, Evidence, RunFailure
+from .link import CODES, EQUIPMENT_HOST, Evidence, RunFailure, valid_run_id
 from .run import provenance
 from .supervise import AC_LOST, CLEANUP_FAILED, REFUSED
 from . import sweep_flight, vehicle_log
@@ -65,6 +65,11 @@ def _number(value, low=0.0):
     return type(value) in (int, float) and low <= value <= 1e6
 
 
+def run_name(suite, arm, seed):
+    """The run ID of one seed. It must pass lab.link.valid_run_id, which load_suite checks."""
+    return f"{suite['suite']}-v{suite['version']}-{arm}-s{seed}"
+
+
 def load_suite(path):
     """Read and check a suite file. Return (suite, sha256 of the file). Raise ValueError when a value
     could not be used: every number is checked here, before the sweep reserves or starts anything."""
@@ -74,13 +79,13 @@ def load_suite(path):
             "scoring", "wind", "faults", "seeds"}
     if not isinstance(suite, dict) or set(suite) != need:
         raise ValueError(f"suite fields must be exactly {sorted(need)}")
-    # The name becomes a part of the sweep folder name.
-    if not isinstance(suite["suite"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", suite["suite"]):
-        raise ValueError("suite must be a name of letters, digits, dots, hyphens and underscores")
+    # The name becomes a part of the sweep folder name and of every run ID.
+    if not isinstance(suite["suite"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", suite["suite"]):
+        raise ValueError("suite must be a name of letters, digits, hyphens and underscores")
     if type(suite["version"]) is not int or suite["version"] < 1:
         raise ValueError("version must be a whole number above 0")
-    if not isinstance(suite["ardupilot"], str) or not suite["ardupilot"].strip():
-        raise ValueError("ardupilot must name the version")
+    if not isinstance(suite["ardupilot"], str) or not suite["ardupilot"].strip() or len(suite["ardupilot"]) > 100:
+        raise ValueError("ardupilot must name the version, in 100 characters at most")
     for section, keys in (("limits", ("run_wall_s", "start_wall_s", "ready_sim_s", "flight_sim_s")),
                           ("mission", ("takeoff_alt_m", "hold_s", "pad_north_m", "pad_east_m")),
                           ("scoring", ("pad_radius_m", "crash_speed_mps")),
@@ -92,6 +97,9 @@ def load_suite(path):
     if not isinstance(seeds, list) or not seeds or any(type(s) is not int or not 0 <= s < 2**63 for s in seeds) \
             or len(set(seeds)) != len(seeds):
         raise ValueError("seeds must be distinct non-negative integers")
+    longest = run_name(suite, "baseline", max(seeds))  # the longer arm name and the seed with the most digits
+    if not valid_run_id(longest):
+        raise ValueError(f"the suite name and version make a run ID of {len(longest)} characters. The limit is 128")
     weights = suite["faults"]["weights"]
     if not isinstance(weights, dict) or set(weights) != set(FAULT_KINDS):
         raise ValueError(f"fault weights must name exactly {FAULT_KINDS}")
@@ -388,7 +396,7 @@ def run_one(suite, suite_id, seed, out, *, reservation, scripts=None, container=
         raise ValueError("run_one needs the held port reservation of the sweep")
     cond = conditions(suite, seed)
     arm = "scripts" if scripts else "baseline"
-    run_id = f"{suite['suite']}-v{suite['version']}-{arm}-s{seed}"
+    run_id = run_name(suite, arm, seed)
     metadata = dict(run_id=run_id, seed=seed,
                     scenario={"name": f"{suite['suite']}-v{suite['version']}-{arm}"},
                     mode="truth", input_sources=["runner", "autopilot", "truth"],

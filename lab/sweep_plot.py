@@ -197,9 +197,11 @@ def _check_touchdown(path, record):
     if cls in ("no_touchdown", "not_armed"):
         raise ValueError(f"{path}: the class is {cls}, but the record has a touchdown")
     # json.loads accepts NaN, and a list with a NaN has no order: one such value would change the CEP silently.
-    if not isinstance(touchdown, dict) or not all(
-            _finite(touchdown.get(key)) for key in ("east_err_m", "north_err_m", "radial_err_m", "speed_mps")):
-        raise ValueError(f"{path}: the touchdown error or speed is not a finite number")
+    need = {"t_sim_s", "east_err_m", "north_err_m", "radial_err_m", "speed_mps"}
+    if not isinstance(touchdown, dict) or not need <= set(touchdown) or not all(map(_finite, touchdown.values())):
+        raise ValueError(f"{path}: a touchdown value is missing or not a finite number")
+    if touchdown["speed_mps"] < 0 or touchdown["radial_err_m"] < 0:
+        raise ValueError(f"{path}: the touchdown speed or the radial error is negative")
     # Format 1 rounded each value to a millimetre. Later formats keep the unrounded values.
     distance = math.hypot(touchdown["east_err_m"], touchdown["north_err_m"])
     if abs(distance - touchdown["radial_err_m"]) > (0.002 if record["format_version"] == 1 else 1e-6):
@@ -226,9 +228,11 @@ def _reconcile(records, summary, not_run):
     outcomes. The outcome counts are counted again from the records: the summary is never trusted.
 
     A seed is either a reported run or a seed that the sweep listed as not run, never both. Each
-    reported run must agree with its record in seed, run ID and outcome class together (and in
-    controller, fault and radial touchdown error where the summary has them). A record that was replaced under the same
-    seed and run ID changes the counts, and the counts then disagree with the summary.
+    reported run must agree with its record in seed, run ID, outcome class and radial touchdown error
+    (and in controller and fault where the summary has them). Every format of the summary holds the
+    radial error of each run (null without a touchdown), so a summary without it is refused. A record
+    that was replaced under the same seed and run ID changes the counts, and the counts then
+    disagree with the summary.
     """
     reported = {run["seed"]: run for run in summary["runs"]}
     if len(reported) != len(summary["runs"]):
@@ -241,13 +245,15 @@ def _reconcile(records, summary, not_run):
         raise ValueError(f"records that the summary of the sweep does not report: {unreported}")
     for record in records:
         run = reported[record["seed"]]
+        if "radial_err_m" not in run:
+            raise ValueError(f"the summary has no radial touchdown error (radial_err_m) for seed {record['seed']}, so "
+                             "the touchdown of its record cannot be checked")
         have = {"run_id": record["run_id"], "class": record["outcome"]["class"],
                 "controller": record["controller"]["kind"], "fault": record["conditions"]["fault"]["kind"],
                 "fault_injected": (record.get("fault_exposure") or {}).get("injected"),
                 "radial_err_m": (record["touchdown"] or {}).get("radial_err_m")}
-        differ = sorted(key for key in ("run_id", "class") if run[key] != have[key]) \
-            + sorted(key for key in ("controller", "fault", "fault_injected", "radial_err_m")
-                     if key in run and run[key] != have[key])
+        differ = sorted(key for key in ("run_id", "class", "radial_err_m") if run[key] != have[key]) \
+            + sorted(key for key in ("controller", "fault", "fault_injected") if key in run and run[key] != have[key])
         if differ:
             raise ValueError(f"the summary and the record of seed {record['seed']} disagree in {differ}: the summary "
                              f"says {[run[key] for key in differ]}, the record says {[have[key] for key in differ]}")
@@ -355,7 +361,10 @@ def _lua_label_refused(record):
 
 
 def _finite(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:  # JSON holds whole numbers of any size; this one is too large for a float
+        return False
 
 
 def _without_log(record):

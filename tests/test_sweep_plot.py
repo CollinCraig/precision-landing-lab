@@ -164,11 +164,15 @@ class StatisticsTests(unittest.TestCase):
     def test_a_record_that_would_corrupt_the_statistics_is_refused(self):
         """One NaN in a sorted list moves the percentiles without any error, so the plotter must not accept it."""
         path = self.folder / self.records[3]["run_id"] / "sweep-run.json"
-        for bad in (math.nan, math.inf, None, "0.1"):
+        cases = [("east_err_m", bad) for bad in (math.nan, math.inf, None, "0.1", 10 ** 400)]
+        cases += [(key, bad) for key in ("t_sim_s", "speed_mps", "estimate_radial_err_m") for bad in (math.nan, 10 ** 400)]
+        for key, bad in cases + [("t_sim_s", "missing"), ("speed_mps", -0.5)]:
             record = json.loads(json.dumps(self.records[3]))
-            record["touchdown"]["east_err_m"] = bad
+            record["touchdown"][key] = bad
+            if bad == "missing":
+                del record["touchdown"][key]
             path.write_text(json.dumps(record))
-            with self.assertRaisesRegex(ValueError, "not a finite number", msg=repr(bad)):
+            with self.assertRaisesRegex(ValueError, "not a finite number|speed .* is negative", msg=f"{key} {str(bad)[:9]}"):
                 self.stats()
         path.write_text("[]")  # valid JSON of another shape
         with self.assertRaisesRegex(ValueError, "not a pll-sweep-run"):
@@ -206,6 +210,12 @@ class StatisticsTests(unittest.TestCase):
                             (moved("same-side", 0.24, 0.24, False), "seed 2 disagree in \\['radial_err_m'\\]")):
             with self.assertRaisesRegex(ValueError, why):
                 self.stats(folder)
+        # Without its radial errors the summary could not show that. No format of the summary leaves them out.
+        for index in (2, 8):  # a landing, and a crash that also counts in the CEP
+            bare = self.copy_of_the_sweep(f"bare-{index}")
+            self.edit(bare, "sweep-summary.json", lambda summary: summary["runs"][index].pop("radial_err_m"))
+            with self.assertRaisesRegex(ValueError, f"no radial touchdown error \\(radial_err_m\\) for seed {index}"):
+                self.stats(bare)
         # Exactly on the pad radius is on the pad, as in the classifier.
         self.assertEqual(self.stats(moved("edge", 0.25, 0.25, True))["totals"]["landed_on_pad"], 5)
 

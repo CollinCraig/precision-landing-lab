@@ -35,8 +35,12 @@ def text(value):
     return isinstance(value, str) and bool(value.strip()) and len(value.encode("utf-8")) <= 1024
 
 
+def valid_run_id(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value))
+
+
 def validate_metadata(meta):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", meta["run_id"]):
+    if not valid_run_id(meta["run_id"]):
         raise ValueError("invalid run_id")
     if type(meta["seed"]) is not int or not 0 <= meta["seed"] <= U64:
         raise ValueError("seed must be a u64")
