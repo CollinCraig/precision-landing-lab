@@ -79,6 +79,13 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(suite_id(), {"name": "dev-sweep", "version": 1, "sha256": V1_FILE_SHA256,
                                       "plan_sha256": V1_PLAN_SHA256, "registered": True, "seeds_in_suite": 100})
 
+    def test_a_checkout_keeps_the_registered_bytes_on_every_system(self):
+        """The registry pins file bytes. Git for Windows writes CRLF unless the repository says otherwise,
+        and then the sweep refuses its own default suite."""
+        done = subprocess.run(["git", "check-attr", "eol", "--", "evals/suites/dev-sweep-v1.json", "scripts/sitl-up"],
+                              cwd=ROOT, capture_output=True, text=True, check=True)
+        self.assertEqual([line.rsplit(": ", 1)[1] for line in done.stdout.splitlines()], ["lf", "lf"])
+
     def test_a_changed_suite_under_the_same_version_is_refused(self):
         """B4: other seeds, another fault assignment or another scoring rule need a new version."""
         data, _ = suite()

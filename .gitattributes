@@ -1,0 +1,3 @@
+# Every text file has LF line endings in a checkout, on Windows too. The scripts run under WSL
+# from the same checkout, and evals/suites/registered.json pins the byte hash of each suite file.
+* text=auto eol=lf
