@@ -346,6 +346,20 @@
     }
   }
 
+  /** The files of one replay must name one run. Otherwise the verdict of another run would show on this flight. */
+  function checkSameRun(viewer, result, manifest) {
+    const files = [['viewer.json', viewer], ['result.json', result], ['manifest.json', manifest]].filter((f) => f[1] !== null);
+    if (files.length < 2) return;
+    const ids = files.map(([name, obj]) => {
+      const id = isObj(obj) ? obj.run_id : undefined;
+      if (typeof id !== 'string' || !id.trim()) throw new Error(name + ' has no run_id, so nothing shows that these files are from one run');
+      return id;
+    });
+    if (ids.some((id) => id !== ids[0])) {
+      throw new Error('These files are from different runs: ' + files.map(([name], i) => name + ' has run_id "' + ids[i] + '"').join(', '));
+    }
+  }
+
   /** Replay: everything is already on disk. Returns {store, result, manifest, label}. */
   const ReplaySource = {
     async fromUrl(runParam, baseHref) {
@@ -355,7 +369,9 @@
         throw new Error(e.message + '. A run needs a viewer.json next to result.json (produced by the exporter, see viewer/FORMAT.md).');
       }
       const [result, manifest] = await Promise.all([fetchJson(urls.result, true), fetchJson(urls.manifest, true)]);
-      return { store: parseViewer(raw), result, manifest, label: urls.dir, raw };
+      const store = parseViewer(raw);
+      checkSameRun(raw, result, manifest);
+      return { store, result, manifest, label: urls.dir, raw };
     },
     async fromFiles(fileList) {
       const files = Array.from(fileList);
@@ -365,7 +381,9 @@
       if (!vf) throw new Error('Select viewer.json (and optionally result.json and manifest.json) together.');
       const read = async (f) => { if (!f) return null; try { return JSON.parse(await f.text()); } catch (e) { throw new Error(f.name + ' is not valid JSON'); } };
       const [raw, result, manifest] = await Promise.all([read(vf), read(byName['result.json']), read(byName['manifest.json'])]);
-      return { store: parseViewer(raw), result, manifest, label: vf.name, raw };
+      const store = parseViewer(raw);
+      checkSameRun(raw, result, manifest);
+      return { store, result, manifest, label: vf.name, raw };
     },
   };
   // M2+: LiveSource = { connect(url, store) } that calls store.append({t,n,e,d,alt,vz,mode,armed,state,hdg}).

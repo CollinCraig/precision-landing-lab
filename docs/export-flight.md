@@ -33,7 +33,7 @@ Alternative without a server: open `viewer/index.html`, select "Load files…", 
 - `--t0 first-position`: time zero is the first position sample. The exporter drops earlier events and prints how many.
 - The default time zero is the first tlog record. The replay then starts with a still period before the first position sample.
 - `--verdict PASS` or `--verdict FAIL`: the tlog has no verdict, so you supply it. The exporter writes `success`, `verdict` and `"verdict_source": "operator"` in the derived `result.json`. The viewer then shows `PASS (operator)` or `FAIL (operator)`. It never shows this verdict as a runner result.
-- `--viewer-only`: write only `viewer.json`. An existing `result.json` stays unchanged. Use this option for a run directory that has its own `result.json`.
+- `--viewer-only`: write only `viewer.json`. An existing `result.json` stays unchanged. Use this option for a run directory that has its own `result.json`. The viewer needs one run ID in all files: give `--run-id` the ID in that `result.json` when the folder has another name.
 - `--sysid N --compid N`: select the vehicle yourself. The default is the first vehicle HEARTBEAT.
 
 ## Limits

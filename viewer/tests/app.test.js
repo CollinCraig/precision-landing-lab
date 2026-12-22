@@ -166,3 +166,37 @@ test('eventLabel makes event kinds readable', () => {
   assert.equal(P.eventLabel(''), '');
   assert.equal(P.eventLabel(undefined), '');
 });
+
+/* Both loaders with the bundled samples: a verdict must belong to the flight that is on screen. */
+const sample = (run, name) => fs.readFileSync(path.join(__dirname, '..', 'samples', run, name), 'utf8');
+const FLIGHT = 'sample-timeout-failure', OTHER = 'sample-clean-hold';
+const LOADERS = {
+  fromFiles: (texts) => P.ReplaySource.fromFiles(Object.entries(texts).map(([name, text]) => ({ name, text: async () => text }))),
+  fromUrl: async (texts) => {
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      const text = texts[new URL(url).pathname.split('/').pop()];
+      return { ok: text !== undefined, status: text === undefined ? 404 : 200, json: async () => JSON.parse(text) };
+    };
+    try { return await P.ReplaySource.fromUrl('runs/x/', 'http://127.0.0.1:8000/viewer/'); } finally { globalThis.fetch = real; }
+  },
+};
+
+for (const [name, load] of Object.entries(LOADERS)) {
+  test(name + ' refuses a result or a manifest of another run', async () => {
+    const own = { 'viewer.json': sample(FLIGHT, 'viewer.json'), 'result.json': sample(FLIGHT, 'result.json'), 'manifest.json': sample(FLIGHT, 'manifest.json') };
+    const run = await load(own);
+    assert.equal(P.summarizeResult(run.result, run.manifest, run.store).verdict, 'fail');
+    await assert.rejects(load({ ...own, 'result.json': sample(OTHER, 'result.json') }), /different runs.*sample-timeout-failure.*sample-clean-hold/);
+    await assert.rejects(load({ ...own, 'manifest.json': sample(OTHER, 'manifest.json') }), /different runs/);
+    const unnamed = JSON.parse(own['result.json']);
+    delete unnamed.run_id;
+    await assert.rejects(load({ ...own, 'result.json': JSON.stringify(unnamed) }), /result\.json has no run_id/);
+  });
+
+  test(name + ' still loads viewer.json alone', async () => {
+    const run = await load({ 'viewer.json': JSON.stringify(good()) });
+    assert.equal(run.result, null);
+    assert.equal(run.store.length, 3);
+  });
+}

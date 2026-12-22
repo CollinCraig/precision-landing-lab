@@ -101,7 +101,10 @@ Rules (enforced by `parseViewer` in `app.js`, tested in `tests/app.test.js`):
   present) are finite numbers in metres, m/s, degrees. No NaN/null.
 - `mode` indexes `modes`; `armed` is 0 or 1; `state` (if present) indexes
   `states`. `modes` is required, `states` required only with `series.state`.
-- `source`, `frame`, `run_id` are informational. `source.kind: "synthetic"`
+- `run_id` names the run. When `result.json` or `manifest.json` is loaded too,
+  every file must have the same `run_id`. The viewer refuses a mixed set, so
+  the verdict of one run never shows on the flight of another.
+- `source` and `frame` are informational. `source.kind: "synthetic"`
   shows a "synthetic" badge.
 - Unknown top-level keys are ignored (the viewer is a reader, not a validator).
 - Coordinates: NED relative to home. `d` is down, so altitude is `-d`.
