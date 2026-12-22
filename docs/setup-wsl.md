@@ -26,6 +26,15 @@ cargo build --locked --manifest-path validator/Cargo.toml
 
 All later commands start in `~/precision-landing-lab`.
 
+**A checkout from before `.gitattributes`.** Every text file now has LF line endings, on Windows too. A checkout that Git for Windows made earlier keeps its CRLF files, and then `lab.sweep` refuses its default suite and the scripts do not start. A new clone is the simplest fix. To convert the checkout in place, commit or stash your changes first, because the second command discards them:
+
+```sh
+git read-tree --empty
+git reset --hard
+```
+
+`git checkout -- .` is not enough: Git sees no change in those files and leaves them as they are.
+
 ## 2. Build the SITL binary
 
 ```sh

@@ -79,7 +79,7 @@ atomically after closing the tlog; an unfinished run is invalid.
 }
 ```
 
-- `run_id`: 1–128 ASCII letters, digits, underscores, or hyphens.
+- `run_id`: 1 to 128 ASCII letters, digits, underscores, or hyphens.
 - `seed`: explicit reproducibility seed; `0` is valid.
 - `scenario`: fixed M1 scenario name, e.g. `m1-first-flight` or
   `m1-auto-smoke`. Version 1 has no free-form scenario parameter bag; introducing

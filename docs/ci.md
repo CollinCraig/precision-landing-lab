@@ -41,6 +41,7 @@ Run all commands from the repository root.
    - Check the format: `cargo fmt --check`
    - Run clippy: `cargo clippy --locked --all-targets -- -D warnings`
    - Run the tests: `cargo test --locked`
+   - Go back to the repository root: `cd ..`
    - Use Rust 1.75.0 for the same result as CI.
 3. Run the viewer tests: `node --test viewer/tests/*.test.js`
 4. Run the hygiene checks: `bash .github/scripts/hygiene.sh`

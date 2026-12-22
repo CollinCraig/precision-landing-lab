@@ -25,7 +25,7 @@ The lab flies a landing controller in ArduPilot SITL, records what happened from
 
 | | Lua sweep | Python mission |
 |---|---|---|
-| Command | `python3 -m lab.sweep --lua <folder>` | `python3 -m lab.run --pilot <folder>` |
+| Command | `python3 -m lab.sweep --lua <folder>` | `python3 -m lab.run --pilot <folder> ...`: see the [full command](pilot-interface.md) |
 | Where the controller runs | Inside the autopilot | In a child process that talks JSON lines to the runner |
 | Who starts SITL | The sweep, once for each seed | You, before the run |
 | Output | A sweep folder with one run folder for each seed | One run folder |
