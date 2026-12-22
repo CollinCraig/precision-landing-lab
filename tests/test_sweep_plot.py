@@ -100,7 +100,8 @@ def write_sweep(folder, records, not_run=(), plan=True, summary=True):
             {"format": "pll-sweep-summary", "format_version": 2, "synthetic": True, "suite": dict(SUITE),
              "not_run_seeds": list(not_run),
              "counts": {cls: sum(1 for r in records if r["outcome"]["class"] == cls) for cls in CLASSES},
-             "runs": [{"run_id": r["run_id"], "seed": r["seed"], "class": r["outcome"]["class"]} for r in records]}))
+             "runs": [{"run_id": r["run_id"], "seed": r["seed"], "class": r["outcome"]["class"],
+                       "radial_err_m": (r["touchdown"] or {}).get("radial_err_m")} for r in records]}))
     return records
 
 
@@ -172,6 +173,49 @@ class StatisticsTests(unittest.TestCase):
         path.write_text("[]")  # valid JSON of another shape
         with self.assertRaisesRegex(ValueError, "not a pll-sweep-run"):
             self.stats()
+
+    def test_a_landing_needs_a_touchdown(self):
+        """An on-pad count without a touchdown point would raise the rate and leave the CEP unchanged."""
+        for index, cls in ((2, "landed_on_pad"), (5, "landed_off_pad")):
+            self.assertEqual(self.records[index]["outcome"]["class"], cls)
+            for number, touchdown in enumerate(({}, None)):
+                records = json.loads(json.dumps(self.records))
+                records[index]["touchdown"] = touchdown
+                folder = self.tmp / f"{cls}-{number}"
+                write_sweep(folder, records)  # the summary agrees with the record
+                with self.assertRaisesRegex(ValueError, "no touchdown|not a finite number", msg=f"{cls} {touchdown}"):
+                    self.stats(folder)
+        records = json.loads(json.dumps(self.records))
+        records[2]["outcome"]["class"] = "no_touchdown"
+        write_sweep(self.tmp / "contradiction", records)
+        with self.assertRaisesRegex(ValueError, "the class is no_touchdown, but the record has a touchdown"):
+            self.stats(self.tmp / "contradiction")
+
+    def test_a_moved_touchdown_never_changes_the_cep_beside_an_unchanged_class(self):
+        """0.15 m becomes 1.5 m: the on-pad count stays the same, so only the geometry can show it."""
+        def moved(name, north, radial, summary):
+            records = json.loads(json.dumps(self.records))
+            records[2]["touchdown"].update(east_err_m=0.0, north_err_m=north, radial_err_m=radial)
+            folder = self.tmp / name
+            write_sweep(folder, records)
+            if not summary:  # the summary of the real sweep
+                (folder / "sweep-summary.json").write_bytes((self.folder / "sweep-summary.json").read_bytes())
+            return folder
+        for folder, why in ((moved("stale-radial", 1.5, 0.15, True), "is not the distance of the touchdown coordinates"),
+                            (moved("wrong-side", 1.5, 1.5, True), "has the class landed_on_pad, but its touchdown is 1.5 m"),
+                            (moved("same-side", 0.24, 0.24, False), "seed 2 disagree in \\['radial_err_m'\\]")):
+            with self.assertRaisesRegex(ValueError, why):
+                self.stats(folder)
+        # Exactly on the pad radius is on the pad, as in the classifier.
+        self.assertEqual(self.stats(moved("edge", 0.25, 0.25, True))["totals"]["landed_on_pad"], 5)
+
+    def test_format_1_touchdowns_are_rounded_to_a_millimetre(self):
+        """The first sweeps rounded each coordinate and the radial error on its own. They stay readable."""
+        record = synthetic_record(0, 0.123, 0.045, version=2)
+        record["touchdown"]["radial_err_m"] = 0.131
+        with self.assertRaisesRegex(ValueError, "not the distance"):
+            sweep_plot._check_touchdown("format 2", record)
+        sweep_plot._check_touchdown("format 1", dict(record, format_version=1))
 
     def test_infrastructure_failures_are_listed_but_not_in_the_rate(self):
         folder = self.tmp / "infra"

@@ -106,10 +106,7 @@ def load_sweep(folder, allow_partial=False):
             raise ValueError(f"{path}: unknown outcome class or fault kind")
         if record["run_id"] != path.parent.name:
             raise ValueError(f"{path}: the record names run {record['run_id']!r}, not its folder (a copied record?)")
-        # json.loads accepts NaN, and a list with a NaN has no order: one such value would change the CEP silently.
-        touchdown = record["touchdown"]
-        if touchdown and not all(_finite(touchdown[key]) for key in ("east_err_m", "north_err_m")):
-            raise ValueError(f"{path}: the touchdown error is not a finite number")
+        _check_touchdown(path, record)
         records.append(record)
     if not records:
         raise ValueError(f"no */sweep-run.json in {folder}")
@@ -176,6 +173,7 @@ def load_sweep(folder, allow_partial=False):
         _reconcile(records, summary, not_run)
     if version >= 2:
         _match_plan(records, plan)
+    _check_landing_classes(records)
     for record in records:
         _apply_rules(folder, record)
     in_suite = plan["suite"].get("seeds_in_suite") if plan else None
@@ -187,13 +185,49 @@ def load_sweep(folder, allow_partial=False):
     return records, context
 
 
+def _check_touchdown(path, record):
+    """Raise ValueError unless the touchdown of one record is absent (null) or a complete, finite
+    measurement whose radial error is the distance of its own coordinates, and unless the outcome
+    class agrees that there was one."""
+    touchdown, cls = record["touchdown"], record["outcome"]["class"]
+    if touchdown is None:
+        if cls in ("landed_on_pad", "landed_off_pad"):
+            raise ValueError(f"{path}: the class is {cls}, but the record has no touchdown")
+        return
+    if cls in ("no_touchdown", "not_armed"):
+        raise ValueError(f"{path}: the class is {cls}, but the record has a touchdown")
+    # json.loads accepts NaN, and a list with a NaN has no order: one such value would change the CEP silently.
+    if not isinstance(touchdown, dict) or not all(
+            _finite(touchdown.get(key)) for key in ("east_err_m", "north_err_m", "radial_err_m", "speed_mps")):
+        raise ValueError(f"{path}: the touchdown error or speed is not a finite number")
+    # Format 1 rounded each value to a millimetre. Later formats keep the unrounded values.
+    distance = math.hypot(touchdown["east_err_m"], touchdown["north_err_m"])
+    if abs(distance - touchdown["radial_err_m"]) > (0.002 if record["format_version"] == 1 else 1e-6):
+        raise ValueError(f"{path}: the radial error {touchdown['radial_err_m']} m is not the distance of the "
+                         f"touchdown coordinates ({distance:.6f} m)")
+
+
+def _check_landing_classes(records):
+    """Raise ValueError unless each landing is on the side of the pad radius that its class says. The
+    sweep classified the recorded radial error, so the same value decides here."""
+    for record in records:
+        radius, cls = record["pad"]["radius_m"], record["outcome"]["class"]
+        if not _finite(radius) or radius <= 0:
+            raise ValueError(f"record {record['run_id']}: the pad radius is not a finite number above 0")
+        if cls in ("landed_on_pad", "landed_off_pad"):
+            radial = record["touchdown"]["radial_err_m"]
+            if (radial <= radius) != (cls == "landed_on_pad"):
+                raise ValueError(f"record {record['run_id']} has the class {cls}, but its touchdown is {radial} m "
+                                 f"from the pad centre and the pad radius is {radius} m")
+
+
 def _reconcile(records, summary, not_run):
     """Raise ValueError unless the records are exactly the runs that the summary reports, with the same
     outcomes. The outcome counts are counted again from the records: the summary is never trusted.
 
     A seed is either a reported run or a seed that the sweep listed as not run, never both. Each
     reported run must agree with its record in seed, run ID and outcome class together (and in
-    controller and fault where the summary has them). A record that was replaced under the same
+    controller, fault and radial touchdown error where the summary has them). A record that was replaced under the same
     seed and run ID changes the counts, and the counts then disagree with the summary.
     """
     reported = {run["seed"]: run for run in summary["runs"]}
@@ -209,9 +243,11 @@ def _reconcile(records, summary, not_run):
         run = reported[record["seed"]]
         have = {"run_id": record["run_id"], "class": record["outcome"]["class"],
                 "controller": record["controller"]["kind"], "fault": record["conditions"]["fault"]["kind"],
-                "fault_injected": (record.get("fault_exposure") or {}).get("injected")}
+                "fault_injected": (record.get("fault_exposure") or {}).get("injected"),
+                "radial_err_m": (record["touchdown"] or {}).get("radial_err_m")}
         differ = sorted(key for key in ("run_id", "class") if run[key] != have[key]) \
-            + sorted(key for key in ("controller", "fault", "fault_injected") if key in run and run[key] != have[key])
+            + sorted(key for key in ("controller", "fault", "fault_injected", "radial_err_m")
+                     if key in run and run[key] != have[key])
         if differ:
             raise ValueError(f"the summary and the record of seed {record['seed']} disagree in {differ}: the summary "
                              f"says {[run[key] for key in differ]}, the record says {[have[key] for key in differ]}")
