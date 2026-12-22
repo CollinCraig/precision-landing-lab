@@ -88,7 +88,12 @@ atomically after closing the tlog; an unfinished run is invalid.
   provenance labels accepted structurally; this does not approve later milestones.
 - `versions`: actual ArduPilot version/build identifier and container image
   pinned as `image@sha256:<64 hex digits>`. Examples contain placeholder hashes;
-  the producer must supply real provenance. A digest of 64 zeros is rejected: it
+  the producer must supply real provenance. The image name has at least one
+  character and no Unicode white space, and the digest digits can be upper or
+  lower case. The name ends at the last `@sha256:`, so it can contain an
+  earlier `@`. The producer (`lab/link.py`) and `plv` accept the same strings:
+  `\S+@sha256:[a-fA-F0-9]{64}` as a Python regular expression that must match
+  the full text, with a maximum of 1024 UTF-8 bytes. A digest of 64 zeros is rejected: it
   names no image. `container` is `null` only for an equipment check (below).
   No Gazebo field exists in M1.
 - `git`: full 40- or 64-hex repository commit and actual boolean dirty flag.
@@ -112,8 +117,9 @@ mission reported success. A validator that predates this rule also rejects such
 a manifest (`container` must be a string). Schema version 1 is unchanged for
 container runs, with one exception: the host name `equipment-check` is now
 reserved. A container manifest with that host and a real digest was valid
-before; `plv` now rejects it. Every other manifest with a real container
-digest validates as before.
+before; `plv` now rejects it. `plv` also accepted an image name that was empty
+or contained white space. It now rejects both, as the producer always did.
+Every other manifest with a real container digest validates as before.
 
 This is a provenance contract, not a sandbox: the validator cannot prove that
 a producer concealed no input or that uninspected files were never read.

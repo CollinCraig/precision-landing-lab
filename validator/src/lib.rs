@@ -23,6 +23,11 @@ fn object<'a>(v: &'a Value, keys: &[&str], at: &str) -> R<&'a Object> {
     }
     Ok(o)
 }
+/// Unicode white space as `\s` in the Python producer (lab/link.py) counts it: the same set as
+/// `char::is_whitespace`, plus the separators U+001C to U+001F.
+fn python_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
 fn string<'a>(v: &'a Value, at: &str) -> R<&'a str> {
     match v {
         Value::String(s) if !s.trim().is_empty() && s.len() <= 1024 => Ok(s),
@@ -153,11 +158,19 @@ pub fn check(dir: &Path) -> R<bool> {
         }
     } else {
         let image = string(&versions["container"], "manifest.versions.container")?;
-        let digest = image.rsplit_once("@sha256:").map(|(_, d)| d);
-        if !digest.is_some_and(|d| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit())) {
-            return Err("manifest.versions.container: require image@sha256:<64 hex>".into());
+        // The same strings as \S+@sha256:[a-fA-F0-9]{64} in lab/link.py. A digest holds no "@", so
+        // the last "@sha256:" starts it and an earlier one is part of the name.
+        let (name, digest) = image.rsplit_once("@sha256:").unwrap_or_default();
+        if name.is_empty()
+            || name.chars().any(python_space)
+            || digest.len() != 64
+            || !digest.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(
+                "manifest.versions.container: require image@sha256:<64 hex>, no spaces".into(),
+            );
         }
-        if digest.is_some_and(|d| d.bytes().all(|c| c == b'0')) {
+        if digest.bytes().all(|c| c == b'0') {
             return Err("manifest.versions.container: a digest of zeros is not an image".into());
         }
         if host == EQUIPMENT_HOST {

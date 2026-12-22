@@ -523,3 +523,75 @@ fn equipment_check_is_never_m1_evidence() {
     run.replace("manifest.json", &"a".repeat(64), &"0".repeat(64));
     run.invalid("digest of zeros");
 }
+// `name` and `digest` are JSON string text, so a control character can be written as an escape.
+fn with_container(name: &str, digest: &str) -> Run {
+    let run = Run::new();
+    let old = format!("ubuntu@sha256:{}", "a".repeat(64));
+    run.replace("manifest.json", &old, &format!("{name}{digest}"));
+    run
+}
+#[test]
+fn container_name_is_not_empty_and_has_no_white_space() {
+    let digest = format!("@sha256:{}", "a".repeat(64));
+    with_container("", &digest).invalid("require image@sha256");
+    // Every character that \s matches in a Python str. Rust alone does not count 1c to 1f.
+    let spaces = (0x09..=0x0d)
+        .chain(0x1c..=0x20)
+        .chain([0x85, 0xa0, 0x1680])
+        .chain(0x2000..=0x200a)
+        .chain([0x2028, 0x2029, 0x202f, 0x205f, 0x3000]);
+    for code in spaces {
+        for name in [
+            format!("\\u{code:04x}"),
+            format!("\\u{code:04x}ubuntu"),
+            format!("ubu\\u{code:04x}ntu"),
+            format!("ubuntu\\u{code:04x}"),
+        ] {
+            with_container(&name, &digest).invalid("require image@sha256");
+        }
+        // White space after the digest is refused too, also one final newline.
+        with_container("ubuntu", &format!("{digest}\\u{code:04x}")).invalid("require image@sha256");
+    }
+}
+#[test]
+fn container_accepts_what_the_python_producer_accepts() {
+    let digest = format!("@sha256:{}", "a".repeat(64));
+    // Control and format characters that are not white space, and letters outside ASCII.
+    for code in [
+        0x00, 0x08, 0x0e, 0x1b, 0x7f, 0x84, 0x86, 0xe9, 0x180e, 0x200b, 0x2060, 0xfeff,
+    ] {
+        let run = with_container(&format!("ubu\\u{code:04x}ntu"), &digest);
+        assert_eq!(run.check(), Ok(true), "U+{code:04X}");
+    }
+    for name in [
+        "@",
+        "ubuntu@24.04",
+        "registry.example:5000/lab/sitl:1.0",
+        &format!("ubuntu{digest}"),
+        &format!("ubuntu@sha256:{}", "0".repeat(64)),
+        "@sha256:",
+    ] {
+        assert_eq!(with_container(name, &digest).check(), Ok(true), "{name}");
+    }
+    for hex in ["A".repeat(64), "0aF9".repeat(16)] {
+        let run = with_container("ubuntu", &format!("@sha256:{hex}"));
+        assert_eq!(run.check(), Ok(true), "{hex}");
+    }
+}
+#[test]
+fn container_digest_is_64_ascii_hex_digits_after_a_lower_case_prefix() {
+    for digest in [
+        String::new(),
+        "@sha256:".into(),
+        format!("@sha256:{}", "a".repeat(63)),
+        format!("@sha256:{}", "a".repeat(65)),
+        format!("@sha256:{}g", "a".repeat(63)),
+        format!("@sha256:{}\\uff11", "a".repeat(63)),
+        format!("@SHA256:{}", "a".repeat(64)),
+        format!("@sha256:{}@", "a".repeat(64)),
+        format!("@sha256:{}@sha256:", "a".repeat(64)),
+        format!(":sha256:{}", "a".repeat(64)),
+    ] {
+        with_container("ubuntu", &digest).invalid("require image@sha256");
+    }
+}
