@@ -1,67 +1,85 @@
-# Architecture (proposed)
+# Architecture
 
-Status: draft — refined during M0/M1. Versions are pinned in M0.
+The lab flies a landing controller in ArduPilot SITL, records what happened from two independent sources (simulator truth and the vehicle's own log), and scores it. This repository is the harness. The controller lives in its own repository, [landing-pilot](https://github.com/CollinCraig/landing-pilot).
+
+![Architecture](architecture.svg)
 
 ## Components
 
-```
-Omarchy laptop (host)
-└── Ubuntu container (distrobox/podman)
-    ├── ArduPilot SITL (ArduCopter)        ← flight controller, unmodified
-    ├── Gazebo + ardupilot_gazebo plugin   ← 3D world, camera (from M2)
-    └── lab/ (Python package)
-        ├── link.py        MAVLink connection helpers (pymavlink)
-        ├── (mission.py     takeoff / hold / land state machine      [Collin, M1: own repository landing-pilot, loaded with --pilot])
-        ├── perception/    AprilTag detection, camera model          [Collin, M2]
-        ├── estimate.py    TargetEstimate producers (truth / camera) [Collin, M3]
-        ├── guidance.py    sends LANDING_TARGET to ArduPilot
-        ├── scenarios.py   seeded conditions (pad offset, light, wind)
-        ├── safety.py      abort / go-around decisions               [Collin, M3]
-        ├── metrics.py     landing error, touchdown speed, detector stats
-        └── run.py         runs a scenario, writes the run directory
-validator/  (Rust crate)   validates a run directory
-reports/                   report, results page, video overlay renderer (Sonnet; Opus accepts)
-worlds/                    Gazebo rooftop vertiport world + assets (licenses tracked)
-runs/<run_id>/             git-ignored outputs
-```
+| Part | What it does |
+|---|---|
+| `python3 -m lab.supervise -- scripts/sitl-up` | Starts the pinned ArduPilot Copter 4.7.2 binary directly. It checks the source commit and the binary hash, and locks the port and the simulator instance. |
+| `lab/supervise.py`, `lab/power.py` | Behind that command: start a simulator only on wall power, watch the power every 0.1 s, and stop the whole process group when power is lost. |
+| `lab/endpoint.py` | Reserves the MAVLink port and the simulator instance, so two jobs never read or command the same simulator. |
+| `lab/sweep.py`, `lab/sweep_flight.py` | Fly every seed of a registered suite on a fresh simulator, inject its wind and fault, and write one scored record for each run. |
+| `lab/vehicle_log.py` | Reads the autopilot's dataflash log. It proves which kind of source requested a mode, and when a fault really started and ended. |
+| `lab/sweep_plot.py` | Checks a sweep folder against its plan, then makes the dispersion plot, the failure taxonomy and the tables. |
+| `lab/run.py`, `lab/link.py`, `lab/mission_io.py` | Run one external Python mission (`--pilot`) as a child process and write schema-1 evidence. |
+| `lab/pilot_api.py`, `lab/mavlite.py`, `lab/learn_cli.py` | The pilot interface, its small MAVLink codec, and the learner commands (`scripts/learn`). |
+| `lab/export_tlog.py`, `viewer/` | Convert a flight log and replay it in 3D in the browser. |
+| `validator/` | `plv`, a Rust crate with no dependencies. It checks the format and the consistency of one run directory. |
+| `worlds/` | Generates the Gazebo rooftop vertiport from the same city file that the viewer uses. The simulator does not load it yet (M2). |
+| `evals/suites/` | Suite files. `registered.json` pins each one by SHA-256. |
 
-## Modes (keep the pieces separable)
+## Two ways to fly a controller
+
+| | Lua sweep | Python mission |
+|---|---|---|
+| Command | `python3 -m lab.sweep --lua <folder>` | `python3 -m lab.run --pilot <folder>` |
+| Where the controller runs | Inside the autopilot | In a child process that talks JSON lines to the runner |
+| Who starts SITL | The sweep, once for each seed | You, before the run |
+| Output | A sweep folder with one run folder for each seed | One run folder |
+| Contract | `docs/sweep.md`, `docs/lua-scripting.md` | `docs/pilot-interface.md`, `lab/PROTOCOL.md` |
+
+## Who writes what
+
+Agents build the platform. These pieces are Collin's own code, and agents do not write solutions for them:
+
+| Piece | Milestone or decision | Status |
+|---|---|---|
+| Landing controller in Lua (`prec_land_fsm.lua`): states and abort guards | D-050 | Written, in landing-pilot |
+| `mission.py`: takeoff, hold and land state machine | M1 | In progress, in landing-pilot |
+| AprilTag detection and camera model | M2 | Planned |
+| Frame chain and `TargetEstimate` producers (truth and camera) | M3 | Planned |
+| Abort and go-around decisions on a camera estimate | M3 | Planned |
+| Held-out evaluation seeds and conditions | M4 | Planned |
+
+## Modes
 
 | Mode | Target estimate from | Purpose |
 |---|---|---|
 | `truth` | Simulator ground truth | Tests guidance alone, with perfect perception. |
-| `camera` | AprilTag on live camera frames | The real evaluation. **Must not read truth.** |
-| `offline` | Recorded frames, scored vs truth | Tests detection alone, no flying. |
+| `camera` | AprilTag on live camera frames | Tests the full chain. The controller must not read truth. |
+| `offline` | Recorded frames, scored against truth | Tests detection alone, with no flight. |
+
+Every flight so far uses truth: the sweep gives the Lua script the true pad offset. `camera` and `offline` are reserved names until M2. `plv` already rejects a `camera` run that declares a truth input.
 
 ## Interfaces
 
-**TargetEstimate** (produced each perception tick):
-`t_sim` (s) · `valid` (bool) · `confidence` (0–1) · `frame` (e.g. `body_frd`,
-`local_ned`) · `position_m` (x, y, z) · `source` (`truth`/`camera`) ·
-`latency_s` (optional).
+**Run directory.** `manifest.json` (what ran, with versions and Git commit), `result.json` (outcome and events) and `flight.tlog` (MAVLink). The contract is `docs/run-format-m1.md`, and `plv check <run directory>` enforces it. A sweep run adds `sweep-run.json` with the conditions, the touchdown error, the outcome class and the evidence for the fault and the controller (`docs/sweep.md`).
 
-**Run directory** `runs/<run_id>/`:
-- `manifest.json` — run_id, seed, scenario params, mode, versions (ArduPilot,
-  Gazebo, container image ID), git commit + dirty flag, host, start time.
-- `result.json` — success, failure_reason, horizontal_error_m,
-  touchdown_speed_mps, time_to_land_s, detector stats (detection rate, mean
-  error, loss events, latency), sim speed factor.
-- `flight.tlog` / ArduPilot log, `frames/` (sampled), `video.mp4`.
+**Replay data.** `viewer.json` and a derived `result.json` (`viewer/FORMAT.md`).
 
-**Validator (Rust)** `plv check runs/<run_id>`: required files present, schema
-valid, timestamps monotonic, manifest/result consistent, and in `camera` mode
-no estimate with `source=truth`. Exit code 0/1 plus a short report.
+**TargetEstimate (planned, M3).** One record for each perception tick: `t_sim` (s), `valid` (bool), `confidence` (0 to 1), `frame` (for example `body_frd` or `local_ned`), `position_m` (x, y, z), `source` (`truth` or `camera`), and optionally `latency_s`.
 
 ## Success definition (per run)
 
-Landed and disarmed **and** horizontal error ≤ 0.25 m **and** touchdown speed
-≤ 0.5 m/s *(proposed)* **and** finished within 120 s *(proposed)* **and** stays
-disarmed on the ground for 5 s. Any failure records a `failure_reason`.
-A **correct abort** (target lost / low confidence / pad occupied → go-around or
-hold) is recorded separately and is not counted as a crash.
+A run succeeds when all of these are true:
+
+- The vehicle landed and disarmed.
+- The horizontal error is at most 0.25 m.
+- The touchdown speed is at most 0.5 m/s (proposed).
+- It finished within 120 s (proposed).
+- It stays disarmed on the ground for 5 s.
+
+This is the target definition for M3. The development sweep uses a part of it: `landed_on_pad` means landed and disarmed within 0.25 m of the pad centre. The sweep records the touchdown speed and classes more than 2.0 m/s as a crash. It does not apply the other limits yet.
+
+A correct abort (target lost, low confidence, pad occupied) is recorded separately and is not a crash.
 
 ## Evaluation rules
 
-- Development seeds and **fixed evaluation seeds** are kept separate.
-- No promise of bit-exact physics replay; logs + frames make every run inspectable.
-- Wind scenarios only after confirming wind support on the pinned Gazebo version.
+- Every planned seed is counted. The plotter refuses a sweep with a missing, repeated or replaced record.
+- Development seeds and held-out evaluation seeds stay separate. `dev-sweep-v1` is a development suite.
+- A suite is registered by hash before it flies. A changed file needs a new version.
+- A run counts for a controller only when the vehicle's own log shows that a script requested a mode in flight.
+- Repeats of a seed have the same conditions and nearly the same trajectory. They are not bit-exact, so each run keeps its logs.

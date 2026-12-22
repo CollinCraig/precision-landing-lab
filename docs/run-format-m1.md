@@ -1,7 +1,7 @@
 # M1 run format, schema version 1
 
-This is the producer/consumer contract for the future Python runner and Rust
-`plv` validator. It covers M1 evidence only: no Gazebo, camera scoring, landing
+This is the producer/consumer contract between the Python runner (`lab/run.py`)
+and the Rust `plv` validator. It covers M1 evidence only: no Gazebo, camera scoring, landing
 accuracy metrics, detector statistics, or mission implementation is required.
 All examples are synthetic and demonstrate encoding, not flight control.
 
