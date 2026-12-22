@@ -149,6 +149,45 @@ class SitlUpTests(unittest.TestCase):
         self.assertIn("not a link made by sitl-up", r.stderr)
         self.assertTrue((self.workdir / "scripts").is_dir())
 
+    def test_a_parameter_file_cannot_switch_scripting_on_without_lua(self):
+        """The scripts link of an earlier Lua start stays in the work directory, also after a wipe. With
+        SCR_ENABLE from a parameter file, those stale scripts would load."""
+        self.record_fake()
+        lua = Path(self.tmp.name) / "lua"
+        lua.mkdir()
+        self.assertEqual(self.run_script("--lua", str(lua)).returncode, 0)
+        self.assertTrue((self.workdir / "scripts").is_symlink())
+        self.rec.unlink()
+        extra, wind = Path(self.tmp.name) / "extra.parm", Path(self.tmp.name) / "wind.parm"
+        wind.write_text("SIM_WIND_SPD 3\n")
+        files = ["--param-file", str(wind), "--param-file", str(extra)]
+        # Spellings that AP_Param::parse_param_line reads (a line goes on as a new line after 99 bytes). One line
+        # that switches scripting on is enough for the refusal, also when a later line switches it off again.
+        for text in ("SCR_ENABLE 1\n", "SCR_ENABLE,1", "SCR_ENABLE\t1\r\n", " \tSCR_ENABLE = 1.0 # on\n",
+                     "scr_enable 2\n", "SCR_ENABLE 0\nSCR_ENABLE 1\n", "SCR_ENABLE 1\nSCR_ENABLE 0\n",
+                     "# a comment\r\nX 1\r\nSCR_ENABLE,1,@READONLY\r\n", "X 1\rSCR_ENABLE 1\r", "SCR_ENABLE 0x1\n",
+                     "#" + "x" * 98 + "SCR_ENABLE 1\n"):
+            with self.subTest(text=text):
+                extra.write_bytes(text.encode())
+                r = self.run_script(*files)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("switches Lua scripting on", r.stderr)
+                self.assertIn("Use --lua DIR", r.stderr)
+                self.assertFalse(self.rec.exists(), "SITL must not start")
+        for option in ("--no-wipe", "--print"):
+            r = self.run_script(option, *files)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), option)
+            self.assertIn("switches Lua scripting on", r.stderr)
+        self.assertEqual(self.run_script("--print", "--lua", str(lua), *files).returncode, 0)
+        for text in ("SCR_ENABLE 0\n", "SCR_ENABLE,0.0\r\n", "# SCR_ENABLE 1\n", "SCR_ENABLE\n",
+                     "SCR_HEAP_SIZE 300000\n"):
+            with self.subTest(text=text):
+                extra.write_bytes(text.encode())
+                r = self.run_script(*files)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(self.rec.exists())
+                self.rec.unlink()
+
     def test_lua_needs_an_existing_folder(self):
         for arguments in (["--lua"], ["--lua", "--print"], ["--lua", str(Path(self.tmp.name) / "missing")]):
             r = self.run_script("--print", *arguments)

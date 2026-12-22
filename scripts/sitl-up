@@ -49,6 +49,7 @@ Start SITL only under the power supervisor (D-008): this script has no power che
                      Link DIR as the scripts directory of the work directory. See docs/lua-scripting.md.
   --speedup N        Simulation speed, a whole number from 1 to 20 (default 1).
   --param-file FILE  Add a parameter defaults file after copter.parm. You can repeat this option.
+                     Without --lua, FILE must not switch Lua scripting on (SCR_ENABLE).
   -h, --help         Show this text.
 Environment: SITL_SRC_DIR (default \$HOME/src/ardupilot), SITL_WORKDIR, SITL_LOCK_FILE,
 SITL_ENDPOINT_LOCK_FILE (extra lock files: the lock files of the port in the lock folder are always
@@ -180,6 +181,26 @@ git -C "$SRC" show "$PIN_COMMIT:$DEFAULTS_REL" 2>/dev/null | cmp -s - "$DEFAULTS
 actual_sha="$(sha256sum "$BIN" | cut -d' ' -f1)"
 [ "$actual_sha" = "$PIN_SHA256" ] || die "binary sha256 $actual_sha differs from pin $PIN_SHA256"
 
+# Print the first line of a parameter file (standard input) that sets SCR_ENABLE to anything but 0.
+# It reads the file as SITL does (AP_Param::parse_param_line, AP_Filesystem::fgets): CR and LF end a
+# line, a longer line goes on as a new line after 99 bytes, a "#" in the first column starts a comment,
+# and spaces, tabs, commas and "=" separate the name from the value.
+scripting_line() {
+  LC_ALL=C awk '
+    function check(line,   part) {
+      if (found != "" || substr(line, 1, 1) == "#") return
+      sub(/^[, =\t]+/, "", line)
+      if (split(line, part, /[, =\t]+/) < 2 || part[2] == "") return
+      if (toupper(part[1]) == "SCR_ENABLE" && part[2] !~ /^[+-]?(0+[.]?0*|[.]0+)([eE][+-]?[0-9]+)?$/) found = part[1] " " part[2]
+    }
+    {
+      rows = split($0, row, /\r/)
+      for (i = 1; i <= rows; i++)
+        for (rest = row[i]; rest != ""; rest = substr(rest, 100)) check(substr(rest, 1, 99))
+    }
+    END { print found }'
+}
+
 # Extra defaults files come after copter.parm, so their values win. SITL takes one comma-separated list.
 defaults_list="$DEFAULTS"
 if [ -n "$LUA_DIR" ]; then
@@ -189,6 +210,11 @@ fi
 for f in "${PARAM_FILES[@]}"; do
   [ -f "$f" ] || die "parameter file not found: $f"
   case "$f" in *,*) die "a parameter file path must not contain a comma: $f" ;; esac
+  if [ -z "$LUA_DIR" ]; then
+    # With scripting on, SITL loads whatever is in ./scripts of the work directory, also after a wipe.
+    line="$(scripting_line < "$f")" || die "cannot read the parameter file: $f"
+    [ -z "$line" ] || die "$f switches Lua scripting on ($line), but --lua is not given. Scripts of an earlier start in the work directory would load. Use --lua DIR to name the scripts, or remove SCR_ENABLE from the file"
+  fi
   defaults_list="$defaults_list,$f"
 done
 # SITL loads Lua scripts from ./scripts in the work directory. --lua makes that name a link to DIR.

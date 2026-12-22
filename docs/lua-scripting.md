@@ -60,4 +60,5 @@ When the script flies the way you want, measure it: `python3 -m lab.sweep --lua 
 - **`Lua: ... out of memory`.** Raise `SCR_HEAP_SIZE` in MAVProxy and restart SITL with `--no-wipe`, or tell an agent to raise the value in `sitl/lua-scripting.parm`.
 - **`Lua: ... exceeded time limit`.** One call of your update function ran too long. Do less work per call, or raise `SCR_VM_I_COUNT`.
 - **The launcher says the scripts link exists.** A start with `--no-wipe` and without `--lua` refuses to run while the `scripts` link of an earlier start is still in the work directory, because the kept parameters could load those scripts again. Use `--lua` again or move the link away.
+- **The launcher says a parameter file switches scripting on.** A file given with `--param-file` sets `SCR_ENABLE`, and `--lua` is missing. The scripts of an earlier start could load. Start with `--lua` and your folder, or remove that line from the file.
 - **Two simulators.** Use `--port` with a different port for each one, and give MAVProxy the same port.
