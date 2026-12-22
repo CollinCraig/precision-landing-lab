@@ -116,7 +116,7 @@ fn record(t: u64, id: u8, v2: bool, boot: u32) -> Vec<u8> {
 #[test]
 fn valid_success_and_cli() {
     let run = Run::new();
-    assert_eq!(run.check().unwrap(), true);
+    assert!(run.check().unwrap());
     let output = Command::new(env!("CARGO_BIN_EXE_plv"))
         .args(["check"])
         .arg(&run.0)
@@ -141,7 +141,7 @@ fn valid_failures_are_not_passes() {
     ] {
         let run = Run::new();
         run.failure(code);
-        assert_eq!(run.check().unwrap(), false);
+        assert!(!run.check().unwrap());
         let output = Command::new(env!("CARGO_BIN_EXE_plv"))
             .arg("check")
             .arg(&run.0)
@@ -163,7 +163,7 @@ fn early_failure_empty_log_is_explicit() {
         "\"source\":\"autopilot\"",
         "\"source\":\"runner\"",
     );
-    assert_eq!(run.check().unwrap(), false);
+    assert!(!run.check().unwrap());
     run.replace("result.json", "connection_failed", "timeout");
     run.invalid("empty evidence");
 }

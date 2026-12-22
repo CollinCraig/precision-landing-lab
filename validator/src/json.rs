@@ -11,34 +11,6 @@ pub enum Value {
     Object(BTreeMap<String, Value>),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn strict_unicode_and_nested_values() {
-        let v = parse(br#"{"value":"\uD83D\uDE80","array":[null,true,false,-1.25e+2]}"#).unwrap();
-        let Value::Object(o) = v else {
-            panic!("expected object")
-        };
-        assert!(matches!(&o["value"], Value::String(s) if s == "🚀"));
-        for bad in [
-            r#""\u+041""#,
-            r#""\uDC00""#,
-            r#""\uD800\u0041""#,
-            "[1,]",
-            "[.1]",
-            "[1.]",
-            "[1e]",
-            "[-]",
-            "[01]",
-            "[true false]",
-        ] {
-            assert!(parse(bad.as_bytes()).is_err(), "accepted {bad}");
-        }
-        assert!(parse(format!("{}0{}", "[".repeat(34), "]".repeat(34)).as_bytes()).is_err());
-    }
-}
-
 pub fn parse(bytes: &[u8]) -> Result<Value, String> {
     let s = std::str::from_utf8(bytes).map_err(|_| "JSON must be UTF-8")?;
     let mut p = Parser { s, i: 0 };
@@ -233,5 +205,33 @@ impl Parser<'_> {
                 _ => out.push(c),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strict_unicode_and_nested_values() {
+        let v = parse(br#"{"value":"\uD83D\uDE80","array":[null,true,false,-1.25e+2]}"#).unwrap();
+        let Value::Object(o) = v else {
+            panic!("expected object")
+        };
+        assert!(matches!(&o["value"], Value::String(s) if s == "🚀"));
+        for bad in [
+            r#""\u+041""#,
+            r#""\uDC00""#,
+            r#""\uD800\u0041""#,
+            "[1,]",
+            "[.1]",
+            "[1.]",
+            "[1e]",
+            "[-]",
+            "[01]",
+            "[true false]",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "accepted {bad}");
+        }
+        assert!(parse(format!("{}0{}", "[".repeat(34), "]".repeat(34)).as_bytes()).is_err());
     }
 }

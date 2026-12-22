@@ -2,8 +2,10 @@
 import base64
 import io
 import json
+import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +17,8 @@ from lab.mission_io import MissionClient
 from lab.mission_child import main as child_main
 from lab.run import run
 from m1_support import FakeAutopilot, metadata, read_selected_tlog, unpack_wire, wire
+
+REPO = Path(__file__).resolve().parents[1]
 
 
 class ClientTests(unittest.TestCase):
@@ -168,6 +172,37 @@ client.outcome(True)
             child_main(["--pilot", "unused", "--profile", "invalid"])
         load.assert_not_called()
         self.assertEqual(json.loads(writer.getvalue())["failure_reason"]["code"], "mission_exception")
+
+
+class HygieneTests(unittest.TestCase):
+    """.github/scripts/hygiene.sh guards what goes public, so it must fail when it cannot look."""
+
+    def check(self, folder):
+        # GIT_CEILING_DIRECTORIES: a checkout above the temporary folder must not answer for it.
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(Path(folder).parent))
+        return subprocess.run(["bash", str(REPO / ".github/scripts/hygiene.sh")], cwd=folder, env=env,
+                              capture_output=True, text=True)
+
+    def test_a_folder_without_tracked_files_is_never_ok(self):
+        with tempfile.TemporaryDirectory() as root:
+            for prepare in ([], ["git", "init", "-q"]):
+                if prepare:
+                    subprocess.run(prepare, cwd=root, check=True)
+                done = self.check(root)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertNotIn("hygiene: OK", done.stdout)
+
+    def test_a_home_path_in_any_tracked_text_file_is_found(self):
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            page = Path(root) / "Übung 1.md"  # Git quotes such a name by default; the check must still open the file
+            page.write_text("clean\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            self.assertEqual(self.check(root).returncode, 0)
+            page.write_text("see /home" + "/someone/notes\n", encoding="utf-8")
+            done = self.check(root)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("home path", done.stdout)
 
 
 if __name__ == "__main__":
