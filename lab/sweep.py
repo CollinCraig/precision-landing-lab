@@ -187,6 +187,8 @@ def classify(obs, suite, baseline):
         return next((event[3] for event in flight if event[1] == kind), None)
 
     crash_text, abort, failsafe = first("crash"), first("abort"), first("failsafe")
+    # The hardest contact of the flight, not only the final touchdown: a hard impact stays a crash after a bounce.
+    impact = max(obs["max_impact_mps"], touchdown["speed_mps"] if touchdown else 0.0)
     if failsafe is None and baseline and obs["armed_s"] is not None and any(
             mode != sweep_flight.AUTO for t, mode in obs["modes"] if t is not None and t > obs["armed_s"]):
         failsafe = "the autopilot left AUTO during the baseline mission"
@@ -202,8 +204,8 @@ def classify(obs, suite, baseline):
             if obs["stop"] == "command_rejected":  # the mission upload failed: the run was never set up
                 return "infrastructure", f"{obs['stop']}: {obs['stop_detail']}"
             return "not_armed", obs["stop_detail"] or "the vehicle did not arm"
-        if crash_text or (touchdown and touchdown["speed_mps"] > scoring["crash_speed_mps"]):
-            return "crash", crash_text or f"touchdown at {touchdown['speed_mps']:.4f} m/s"
+        if crash_text or impact > scoring["crash_speed_mps"]:
+            return "crash", crash_text or f"ground impact at {impact:.4f} m/s"
         if obs["stop"] != "complete":
             return "timeout", obs["stop_detail"] or obs["stop"]
         if abort:
@@ -211,7 +213,7 @@ def classify(obs, suite, baseline):
         if failsafe:
             return "failsafe", failsafe
         if touchdown is None:
-            return "no_touchdown", "the vehicle disarmed, but no touchdown was observed"
+            return "no_touchdown", "the vehicle disarmed, but no touchdown was observed before the disarm"
         where = f"{touchdown['radial_err_m']:.4f} m from the pad centre"
         return ("landed_off_pad" if observed["touchdown"] == "off_pad" else "landed_on_pad"), where
 
@@ -446,7 +448,7 @@ def run_one(suite, suite_id, seed, out, *, reservation, scripts=None, container=
               "touchdown": obs["touchdown"], "final": obs["final"],
               "timeline_sim_s": {key: obs[key] for key in ("armed_s", "airborne_s", "descent_s", "touchdown_s",
                                                            "disarmed_s", "end_s")},
-              "max_height_m": obs["max_height_m"],
+              "max_height_m": obs["max_height_m"], "max_impact_mps": obs["max_impact_mps"],
               "fault_actions": obs["fault_actions"], "events": obs["events"], "modes": obs["modes"],
               "statustext": obs["statustext"],
               "speedup": suite["speedup"], "wall_s": round(time.monotonic() - began, 1),

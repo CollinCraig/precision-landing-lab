@@ -130,7 +130,7 @@ The sweep folder holds `sweep-plan.json` (written first), `sweep-summary.json` (
 | `sitl/` | The SITL work directory with the vehicle log: the full dataflash log that the autopilot writes itself (`sitl/logs/*.BIN`, about 5 MB for each run). It is evidence, not only a debug aid: keep it with the record. |
 | `aux.tlog` | Diagnostic MAVLink messages, as in other runs. |
 
-`sweep-run.json` fields: `run_id`, `seed`, `suite` (name, version, file hash, plan digest, registered or not), `arm` (`baseline` or `scripts`), `controller` (below), `evidence` (`equipment-check`, or the container image that the caller named), `conditions`, `boot_params`, `pad`, `outcome` (`class`, `detail`, `observed`), `fault_exposure`, `vehicle_log`, `touchdown` (true north, east and radial error in metres, the estimate's radial error, the touchdown speed, all unrounded), `final`, `timeline_sim_s`, `max_height_m`, `fault_actions`, `events`, `modes`, `statustext`, `speedup`, `wall_s`, `schema1_success`, `cleanup_error`, `port_busy` and `teardown` (the supervisor's exit status).
+`sweep-run.json` fields: `run_id`, `seed`, `suite` (name, version, file hash, plan digest, registered or not), `arm` (`baseline` or `scripts`), `controller` (below), `evidence` (`equipment-check`, or the container image that the caller named), `conditions`, `boot_params`, `pad`, `outcome` (`class`, `detail`, `observed`), `fault_exposure`, `vehicle_log`, `touchdown` (true north, east and radial error in metres, the estimate's radial error, the touchdown speed, all unrounded), `final`, `timeline_sim_s`, `max_height_m`, `max_impact_mps` (the fastest ground contact), `fault_actions`, `events`, `modes`, `statustext`, `speedup`, `wall_s`, `schema1_success`, `cleanup_error`, `port_busy` and `teardown` (the supervisor's exit status).
 
 - `vehicle_log` names the dataflash log of the run (`file`, `sha256`, `bytes`), lists its MODE records (`modes`: time in seconds, mode number, reason number) and says in `error` why a log could not be used (none, more than one, unreadable). `lab/vehicle_log.py` reads the log with no extra package. Its times are the autopilot's own time since boot, the same clock as the telemetry times in the record.
 - `controller.kind` says who flew, and it has three values (D-052):
@@ -158,11 +158,11 @@ Each run gets exactly one class. The first rule that matches wins.
 |---|---|
 | `infrastructure` | The run could not be flown or observed: no link, a busy port, missing startup telemetry, a refused mission upload, power refused or lost, SITL stopped, an unconfirmed cleanup, a stop signal, a runner error. Left out of the rates, always listed. |
 | `not_armed` | The vehicle never armed inside the ready limit. |
-| `crash` | ArduPilot reported a crash (`Crash: ...`) after arming, or the true touchdown speed was above 2.0 m/s. |
+| `crash` | ArduPilot reported a crash (`Crash: ...`) after arming, or the vehicle hit the ground faster than 2.0 m/s at any contact after the takeoff, also when it bounced and then landed softly. |
 | `timeout` | A time limit ended the run before the disarm. |
 | `abort` | The controller declared an abort after arming: a text message that starts with `PLL-ABORT`. |
 | `failsafe` | A fault triggered an ArduPilot failsafe after arming: a message that starts as ArduPilot's failsafe messages do (for example `EKF Failsafe`, `EKF variance`, `Radio Failsafe`), or, for a baseline run, a mode change out of AUTO. |
-| `no_touchdown` | The vehicle disarmed, but the tracker saw no touchdown. |
+| `no_touchdown` | The vehicle disarmed, but the tracker saw no touchdown before the disarm. |
 | `landed_off_pad` | It landed and disarmed, and the true touchdown point is more than 0.25 m from the pad centre. |
 | `landed_on_pad` | It landed and disarmed within 0.25 m. |
 
@@ -170,7 +170,7 @@ The class is one label, so a higher rule can cover a lower one: a timeout ranks 
 
 Only text messages after arming count, and only in ArduPilot's own shapes. A pre-arm warning, a "cleared" notice, or a script text that only holds the word "failsafe" does not classify a run. The record keeps these events in `events`, apart from the display list `statustext` (which stops at 300 texts).
 
-The touchdown is the first truth sample below 0.10 m after the vehicle was airborne (1 m above the ground). When the vehicle rises above 1 m again while armed, that touch was not the landing: the next one counts, and a vehicle that disarms in the air has no touchdown. It does not need the full climb: a vehicle that rises 3 m and falls is scored. Touchdown speed is the fastest true descent rate in the 0.5 s before it. The classifier compares unrounded values: 0.2504 m is off the pad, and exactly 0.25 m is on it. The 0.25 m radius is the success threshold in `docs/architecture.md`; the 2.0 m/s crash speed is a platform guess. Both are in the suite file.
+The touchdown is the first truth sample below 0.10 m after the vehicle was airborne (1 m above the ground). When the vehicle rises above 1 m again while armed, that touch was not the landing: the next one counts. Ground contact after the disarm is never a touchdown: a vehicle that disarms in the air has none, also when it falls softly onto the pad. The disarm time is the first HEARTBEAT that shows it, so the tracker cannot see a disarm that is less than one heartbeat before the contact. It does not need the full climb: a vehicle that rises 3 m and falls is scored. Touchdown speed is the fastest true descent rate in the 0.5 s before it. `max_impact_mps` in the record is the highest such speed over every ground contact after the takeoff, before or after the disarm. The crash rule uses it, so a bounce or a second landing cannot hide a hard impact. The classifier compares unrounded values: 0.2504 m is off the pad, and exactly 0.25 m is on it. The 0.25 m radius is the success threshold in `docs/architecture.md`; the 2.0 m/s crash speed is a platform guess. Both are in the suite file.
 
 ## The plots
 

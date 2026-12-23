@@ -351,7 +351,8 @@ class Flight:
     def empty():
         """An observation in which nothing happened yet."""
         return {"armed_s": None, "airborne_s": None, "descent_s": None, "touchdown_s": None,
-                "disarmed_s": None, "end_s": None, "max_height_m": 0.0, "touchdown": None,
+                "disarmed_s": None, "end_s": None, "max_height_m": 0.0, "max_impact_mps": 0.0,
+                "touchdown": None,  # the contact that counts as the landing (see track)
                 "final": None, "statustext": [], "events": [], "modes": [], "fault_actions": [],
                 "takeover": None,  # GUIDED seen in flight: a hint only, never credit (see attribution)
                 "stop": None, "stop_detail": None}
@@ -460,12 +461,18 @@ class Flight:
         if o["touchdown_s"] is not None and self.armed and h > 1.0:
             o["touchdown"] = o["touchdown_s"] = None
             self.evidence.event("airborne_again", "truth")
-        # Any return to the ground after the vehicle was airborne is a touchdown. It does not need the
-        # nominal descent above: a vehicle that climbs to 3 m and falls is scored too.
-        if o["touchdown_s"] is None and h < 0.10:
+        if h >= 0.10:
+            return
+        # The hardest contact of the whole flight, whatever the vehicle did next: a bounce, a new landing
+        # or a disarm in the air does not undo an impact.
+        speed = max([vd for t, vd in self.recent if self.sim_t - t <= 0.5] + [0.0])
+        o["max_impact_mps"] = max(o["max_impact_mps"], speed)
+        # A return to the ground after the vehicle was airborne is a touchdown. It does not need the
+        # nominal descent above: a vehicle that climbs to 3 m and falls is scored too. A vehicle that
+        # disarmed before it touched the ground fell: it has an impact, but no touchdown.
+        if o["touchdown_s"] is None and o["disarmed_s"] is None:
             o["touchdown_s"] = self.sim_t
-            speeds = [vd for t, vd in self.recent if self.sim_t - t <= 0.5]
-            o["touchdown"] = dict(self.position(), speed_mps=max(speeds + [0.0]))
+            o["touchdown"] = dict(self.position(), speed_mps=speed)
             self.evidence.event("touchdown", "truth")
 
     def position(self):

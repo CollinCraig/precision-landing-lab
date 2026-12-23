@@ -382,6 +382,46 @@ class TrackerTests(unittest.TestCase):
         cls, detail, _ = sweep.classify(dict(f.obs, stop="complete"), suite()[0], baseline=True)
         self.assertEqual(cls, "no_touchdown", detail)
 
+    def classed(self, f):
+        cls, detail, observed = sweep.classify(dict(f.obs, stop="complete"), suite()[0], baseline=True)
+        return cls, detail, observed["touchdown"]
+
+    def test_a_bounce_does_not_hide_a_hard_impact(self):
+        """A2: 3.5 m/s into the pad, a bounce above 1 m, then a soft touchdown on the pad. It is a crash."""
+        for impact, expected in ((3.5, "crash"), (0.5, "landed_on_pad")):
+            f = self.flight()
+            self.feed(f, 1.0, 0.0, armed=False)
+            for t, h, vd in ((2.0, 0.0, 0.0), (3.0, 10.0, 0.0), (9.0, 0.5, impact), (9.1, 0.05, impact),
+                             (9.6, 1.5, -1.0), (12.0, 0.4, 0.4), (13.0, 0.02, 0.4)):
+                self.feed(f, t, h, vd=vd)
+            self.feed(f, 15.0, 0.0, armed=False)
+            self.assertEqual((f.obs["touchdown_s"], f.obs["touchdown"]["speed_mps"]), (13.0, 0.4), "the final touchdown")
+            cls, detail, _ = self.classed(f)
+            self.assertEqual(cls, expected, detail)
+            self.assertEqual(f.obs["max_impact_mps"], impact)
+            if expected == "crash":
+                self.assertIn("3.5000 m/s", detail)
+
+    def test_a_contact_after_the_disarm_is_no_landing(self):
+        """A3: disarmed in the air at 14.0 s, on the pad at 14.2 s. Soft is no touchdown, hard is a crash."""
+        for vd, expected in ((0.8, "no_touchdown"), (3.5, "crash")):
+            f = self.flight()
+            self.feed(f, 1.0, 0.0, armed=False)
+            for t, h in ((2.0, 0.0), (3.0, 10.0), (13.0, 0.8)):
+                self.feed(f, t, h, vd=0.5)
+            self.feed(f, 14.0, 0.3, vd=vd, armed=False)
+            self.feed(f, 14.2, 0.02, vd=vd, armed=False)
+            self.assertEqual(f.obs["disarmed_s"], 14.0)
+            self.assertEqual(self.classed(f)[::2], (expected, None))
+            self.assertIsNone(f.obs["touchdown_s"])
+        # The usual order still lands: contact first, then the disarm.
+        f = self.flight()
+        self.feed(f, 1.0, 0.0, armed=False)
+        for t, h in ((2.0, 0.0), (3.0, 10.0), (13.0, 0.4), (14.0, 0.02)):
+            self.feed(f, t, h, vd=0.5)
+        self.feed(f, 14.2, 0.0, armed=False)
+        self.assertEqual(self.classed(f)[::2], ("landed_on_pad", "on_pad"))
+
     def test_a_reply_to_the_clear_request_never_confirms_the_fault(self):
         """B3: the switch-on request is lost. The switch-off reply confirms only the switch-off."""
         f = self.flight(5200)  # this seed has a GPS loss: on is SIM_GPS1_ENABLE 0, off is 1
