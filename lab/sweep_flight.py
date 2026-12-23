@@ -455,6 +455,11 @@ class Flight:
                 and o["max_height_m"] >= 0.8 * self.mission["takeoff_alt_m"]:
             o["descent_s"] = self.sim_t
             self.evidence.event("descent_started", "truth")
+        # A vehicle that is airborne again has not landed: the touch before was a bounce or a go-around.
+        # The next return to the ground is the touchdown that counts. Without one there is none.
+        if o["touchdown_s"] is not None and self.armed and h > 1.0:
+            o["touchdown"] = o["touchdown_s"] = None
+            self.evidence.event("airborne_again", "truth")
         # Any return to the ground after the vehicle was airborne is a touchdown. It does not need the
         # nominal descent above: a vehicle that climbs to 3 m and falls is scored too.
         if o["touchdown_s"] is None and h < 0.10:

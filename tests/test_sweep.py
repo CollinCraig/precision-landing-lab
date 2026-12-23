@@ -363,6 +363,25 @@ class TrackerTests(unittest.TestCase):
         cls, detail, _ = sweep.classify(dict(f.obs, stop="complete"), suite()[0], baseline=True)
         self.assertEqual(cls, "crash", detail)
 
+    def test_a_touch_and_go_is_not_the_landing(self):
+        """The vehicle touches the pad, climbs again and leaves. The last touchdown is scored, or none."""
+        def touch_and_go():
+            f = self.flight()
+            self.feed(f, 1.0, 0.0, armed=False)
+            for t, h in ((2.0, 0.0), (3.0, 10.0), (9.0, 0.5), (10.0, 0.02), (11.0, 0.6), (12.0, 5.0)):
+                self.feed(f, t, h, vd=0.5)
+            self.assertIsNone(f.obs["touchdown_s"], "airborne again")
+            return f
+        f = touch_and_go()
+        self.feed(f, 20.0, 0.02, north=28.0, vd=0.5)
+        self.feed(f, 23.0, 0.0, north=28.0, armed=False)
+        cls, detail, _ = sweep.classify(dict(f.obs, stop="complete"), suite()[0], baseline=True)
+        self.assertEqual((cls, f.obs["touchdown_s"]), ("landed_off_pad", 20.0), detail)
+        f = touch_and_go()
+        self.feed(f, 13.0, 5.0, armed=False)
+        cls, detail, _ = sweep.classify(dict(f.obs, stop="complete"), suite()[0], baseline=True)
+        self.assertEqual(cls, "no_touchdown", detail)
+
     def test_a_reply_to_the_clear_request_never_confirms_the_fault(self):
         """B3: the switch-on request is lost. The switch-off reply confirms only the switch-off."""
         f = self.flight(5200)  # this seed has a GPS loss: on is SIM_GPS1_ENABLE 0, off is 1

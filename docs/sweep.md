@@ -170,7 +170,7 @@ The class is one label, so a higher rule can cover a lower one: a timeout ranks 
 
 Only text messages after arming count, and only in ArduPilot's own shapes. A pre-arm warning, a "cleared" notice, or a script text that only holds the word "failsafe" does not classify a run. The record keeps these events in `events`, apart from the display list `statustext` (which stops at 300 texts).
 
-The touchdown is the first truth sample below 0.10 m after the vehicle was airborne (1 m above the ground). It does not need the full climb: a vehicle that rises 3 m and falls is scored. Touchdown speed is the fastest true descent rate in the 0.5 s before it. The classifier compares unrounded values: 0.2504 m is off the pad, and exactly 0.25 m is on it. The 0.25 m radius is the success threshold in `docs/architecture.md`; the 2.0 m/s crash speed is a platform guess. Both are in the suite file.
+The touchdown is the first truth sample below 0.10 m after the vehicle was airborne (1 m above the ground). When the vehicle rises above 1 m again while armed, that touch was not the landing: the next one counts, and a vehicle that disarms in the air has no touchdown. It does not need the full climb: a vehicle that rises 3 m and falls is scored. Touchdown speed is the fastest true descent rate in the 0.5 s before it. The classifier compares unrounded values: 0.2504 m is off the pad, and exactly 0.25 m is on it. The 0.25 m radius is the success threshold in `docs/architecture.md`; the 2.0 m/s crash speed is a platform guess. Both are in the suite file.
 
 ## The plots
 

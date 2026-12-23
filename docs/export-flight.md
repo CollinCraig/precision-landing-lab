@@ -44,6 +44,7 @@ Alternative without a server: open `viewer/index.html`, select "Load files…", 
 - The CRC extra of each message comes from `lab/mavlink_crc_extra.py` (the ardupilotmega dialect, generated from pymavlink; the file header names the version and the command). A frame with a bad CRC or with a message id that is not in the table is skipped and counted. The exporter then looks for the next record. A message that is not in the dialect is skipped too.
 - It skips bad frames and counts the skipped bytes. Check that `skipped_bytes` is 0. It does not join chunked STATUSTEXT messages.
 - A gap of more than one day between records is not an error. The exporter counts it in `large_gaps` and prints a warning.
+- A record that is older than a record before it gets the time of that record. The exporter counts it in `time_backwards` and prints a warning. The record time is outside the MAVLink checksum, so one damaged time can move all later samples to one time.
 - Attitude columns use only the latest ATTITUDE record at or before each position sample. Before the first ATTITUDE record, the value is `null`. An ATTITUDE record with NaN or Infinity also gives `null`.
 - Mode names are ArduCopter names. Other vehicles show `MODE_<number>`.
 - A tlog has no mission state, so the viewer colours the run by flight mode.

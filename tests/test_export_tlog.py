@@ -1,4 +1,6 @@
 """Tests for lab.export_tlog with a synthetic tlog built in memory (no host data)."""
+import contextlib
+import io
 import json
 import math
 from pathlib import Path
@@ -431,6 +433,19 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(parsed["stats"]["large_gaps"], 1)
         self.tlog.write_bytes(data)
         self.assertEqual(main([str(self.tlog), str(self.dir / "o")]), 0)
+
+    def test_a_damaged_record_time_gives_a_warning(self):
+        # The record time is outside the MAVLink checksum: one flipped bit moves every later sample.
+        for damaged in (False, True):
+            times = [i * 200_000 for i in range(20)]
+            if damaged:
+                times[5] += 1 << 34
+            self.tlog.write_bytes(record(0, heartbeat(4, 1)) + b"".join(
+                record(t, position(LAT, LON, 1000, 0, 0)) for t in times))
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                self.assertEqual(main([str(self.tlog), str(self.dir / "o")]), 0)
+            self.assertEqual("time_backwards: 14" in errors.getvalue(), damaged, errors.getvalue())
 
     def test_short_v1_payload_is_rejected(self):  # finding 7
         good = struct.pack("<IiiiihhhH", 0, LAT, LON, 0, 3000, 0, 0, 0, 100)

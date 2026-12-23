@@ -491,6 +491,8 @@ def main(argv=None):
     for key, text in (
         ("skipped_bytes", "bad or corrupt data was skipped"),
         ("large_gaps", "a gap of more than one day between records"),
+        ("time_backwards", "records are older than one before them and were moved to its time, "
+                           "so the replay time after that point can be wrong"),
         ("nonfinite_attitudes", "ATTITUDE records with NaN or Infinity became null"),
     ):
         if summary[key]:
