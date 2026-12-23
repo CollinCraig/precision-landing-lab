@@ -342,7 +342,7 @@ class Flight:
         self.seq = None              # active mission item
         self.recent = collections.deque(maxlen=64)  # (sim_t, finite downward speed) for the touchdown speed
         self.height_t = -math.inf    # sim_t of the latest usable (finite) truth height
-        self.blind = False           # the latest truth height was not usable
+        self.blind_end = False       # the latest height was not usable, and the vehicle could still hit the ground
         self.blind_takeoff = False   # a height was not usable while armed, before the vehicle was seen airborne
         self.blind_vd = 0.0          # fastest descent while the height was unusable, since last seen airborne
         self.last_gcs_heartbeat = 0.0
@@ -403,14 +403,19 @@ class Flight:
             # past this point could slip through a threshold or hide a real value in max().
             if self.sim_t is not None and math.isfinite(msg.vd):
                 self.recent.append((self.sim_t, msg.vd))
-            self.blind = not math.isfinite(msg.alt)
-            if self.blind and self.armed and o["airborne_s"] is None:
-                self.blind_takeoff = True
-            if not self.blind:
+            if math.isfinite(msg.alt):
+                self.blind_end = False
                 self.truth = (msg.lat_int / 1e7, msg.lon_int / 1e7, msg.alt, msg.vd)
                 self.track()
-            elif math.isfinite(msg.vd):  # kept apart from `recent`, which forgets after 64 samples
-                self.blind_vd = max(self.blind_vd, msg.vd)
+            else:
+                height = self.height()  # the last usable one
+                if self.armed and o["airborne_s"] is None:
+                    self.blind_takeoff = True
+                # A disarmed vehicle that was last seen on the ground stays there: a gap that starts then hides nothing.
+                if self.armed or height is None or height >= 0.10:
+                    self.blind_end = True
+                if math.isfinite(msg.vd):  # kept apart from `recent`, which forgets after 64 samples
+                    self.blind_vd = max(self.blind_vd, msg.vd)
         elif kind == "HEARTBEAT":
             armed = bool(msg.base_mode & 128)
             if msg.custom_mode != self.mode:
@@ -571,9 +576,10 @@ class Flight:
         except RunFailure as failure:
             o["stop"], o["stop_detail"] = failure.code, failure.detail
         o["end_s"] = self.sim_t
-        # What an armed vehicle did after the last usable height was never seen. The same is true for a flight
-        # that was never seen airborne because the heights of its takeoff were not usable.
-        if o["armed_s"] is not None and (self.blind or (self.blind_takeoff and o["airborne_s"] is None)):
+        # What a flying vehicle did after the last usable height was never seen. A vehicle that was never seen
+        # airborne did not fly, unless a height was unusable while it was armed: then nobody saw its takeoff.
+        flew = o["airborne_s"] is not None
+        if (flew and self.blind_end) or (not flew and self.blind_takeoff):
             o["impact_unmeasured"] = True
         if self.truth is not None and self.pad is not None:
             o["final"] = dict(self.position(), height_m=self.height())

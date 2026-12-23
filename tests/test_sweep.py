@@ -1033,7 +1033,8 @@ class ScriptedVehicle:
     `ground_mode` and disarms. It confirms every parameter request at once.
     """
 
-    def __init__(self, ground_s=10.0, ground_mode=3, descent_vd=(), blind_s=(math.inf, math.inf)):
+    def __init__(self, ground_s=10.0, ground_mode=3, descent_vd=(), blind_s=(math.inf, math.inf), path=None):
+        self.path = path  # another height in metres, from the seconds after the arming
         self.blind_s = blind_s  # from and to, in seconds after the arming: the truth heights are NaN
         self.descent_vd = list(descent_vd)  # the downward speeds of the descent samples, then 0.5 m/s again
         self.t, self.queue, self.mode, self.armed, self.armed_at = 0.0, [], 0, False, None
@@ -1057,6 +1058,8 @@ class ScriptedVehicle:
         if self.armed_at is None:
             return 0.0
         since = self.t - self.armed_at
+        if self.path:
+            return self.path(since)
         return 2.0 * since if since < 5.0 else 10.0 if since < 7.0 else max(0.0, 10.0 - 12.0 * (since - 7.0))
 
     def recv_match(self, blocking=False):
@@ -1148,6 +1151,33 @@ class ScriptedFlightTests(unittest.TestCase):
         # A gap on the ground before the takeoff says nothing about the flight.
         _, obs = self.fly(seed=5207, blind_s=(0.0, 0.3))
         self.assertFalse(obs["impact_unmeasured"])
+
+    def test_unusable_heights_after_the_disarm_on_the_ground_change_no_result(self):
+        """The scripted vehicle disarms 18 s after the arming. The run watches it for a moment longer."""
+        def ground(since):
+            return 0.0
+
+        def hover(since):
+            return min(5.0, 2.0 * since)
+        for path, start, hidden, expected in (
+                (ground, math.inf, False, "no_touchdown"),   # armed on the ground, never airborne
+                (ground, 18.5, False, "no_touchdown"),       # every height while armed was usable
+                (ground, 17.0, True, "infrastructure"),      # still armed: a takeoff would not be seen
+                (None, math.inf, False, "landed_off_pad"),
+                (None, 18.5, False, "landed_off_pad"),       # landed and disarmed before the gap
+                (None, 17.0, True, "infrastructure"),        # still armed: a new takeoff would not be seen
+                (hover, math.inf, False, "no_touchdown"),
+                (hover, 18.5, True, "infrastructure")):      # disarmed in the air: nobody saw the fall
+            with self.subTest(path=path and path.__name__, start=start):
+                _, obs = self.fly(seed=5207, path=path, blind_s=(start, math.inf))
+                self.assertGreater(obs["end_s"], obs["armed_s"] + 18.5, "the gap is a part of the run")
+                self.assertEqual((obs["stop"], obs["impact_unmeasured"]), ("complete", hidden))
+                self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], expected)
+        _, obs = self.fly(seed=5207, path=ground, blind_s=(5.0, 6.0))  # a gap while armed, then usable heights again
+        self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], "infrastructure")
+        for start in (8.1, 18.5):  # a measured crash stays one
+            _, obs = self.fly(seed=5207, descent_vd=(0.5, 0.5, 3.2, 3.2), blind_s=(start, math.inf))
+            self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], "crash")
 
     def test_an_armed_guided_heartbeat_on_the_ground_earns_no_lua_credit(self):
         """B5, round 2, through the real loop: GUIDED appears only after the touchdown, while still armed."""
