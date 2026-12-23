@@ -576,10 +576,9 @@ class Flight:
         except RunFailure as failure:
             o["stop"], o["stop_detail"] = failure.code, failure.detail
         o["end_s"] = self.sim_t
-        # What a flying vehicle did after the last usable height was never seen. A vehicle that was never seen
-        # airborne did not fly, unless a height was unusable while it was armed: then nobody saw its takeoff.
-        flew = o["airborne_s"] is not None
-        if (flew and self.blind_end) or (not flew and self.blind_takeoff):
+        # What the vehicle did after the last usable height was never seen, also when it was below 1 m. The same
+        # is true for a takeoff that nobody saw because a height was unusable while the vehicle was armed.
+        if o["armed_s"] is not None and (self.blind_end or (self.blind_takeoff and o["airborne_s"] is None)):
             o["impact_unmeasured"] = True
         if self.truth is not None and self.pad is not None:
             o["final"] = dict(self.position(), height_m=self.height())

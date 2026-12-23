@@ -1179,6 +1179,13 @@ class ScriptedFlightTests(unittest.TestCase):
             _, obs = self.fly(seed=5207, descent_vd=(0.5, 0.5, 3.2, 3.2), blind_s=(start, math.inf))
             self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], "crash")
 
+    def test_a_gap_after_a_disarm_in_the_air_below_1_m_is_not_scored(self):
+        """Last seen at 0.75 m, disarmed: the fall was not seen, although the vehicle never counted as airborne."""
+        for start, expected in ((18.5, "infrastructure"), (math.inf, "no_touchdown")):
+            _, obs = self.fly(seed=5207, path=lambda since: min(0.75, 2 * since), blind_s=(start, math.inf))
+            self.assertEqual((obs["stop"], obs["airborne_s"]), ("complete", None))
+            self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], expected)
+
     def test_an_armed_guided_heartbeat_on_the_ground_earns_no_lua_credit(self):
         """B5, round 2, through the real loop: GUIDED appears only after the touchdown, while still armed."""
         cond, obs = self.fly(seed=5207, ground_mode=sweep_flight.GUIDED)
