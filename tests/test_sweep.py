@@ -1135,6 +1135,16 @@ class ScriptedFlightTests(unittest.TestCase):
             _, obs = self.fly(seed=5207, descent_vd=(0.5, 0.5, vd), blind_s=(7.6, 9.0))
             self.assertEqual(obs["max_impact_mps"], vd)
             self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], expected)
+        # The takeoff itself was not seen: at 0.5 s the vehicle is not yet at 1 m. It flew, so this is no
+        # no_touchdown, also when the heights come back after the vehicle is on the ground again.
+        for end in (math.inf, 9.0):
+            _, obs = self.fly(seed=5207, blind_s=(0.5, end))
+            self.assertEqual((obs["stop"], obs["airborne_s"]), ("complete", None))
+            self.assertGreater(obs["armed_s"], 0)
+            cls, detail, _ = sweep.classify(obs, suite()[0], baseline=True)
+            self.assertEqual(cls, "infrastructure", detail)
+            obs["max_impact_mps"] = 3.2
+            self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], "crash", "a measured crash stays one")
         # A gap on the ground before the takeoff says nothing about the flight.
         _, obs = self.fly(seed=5207, blind_s=(0.0, 0.3))
         self.assertFalse(obs["impact_unmeasured"])

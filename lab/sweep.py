@@ -75,7 +75,8 @@ def run_name(suite, arm, seed, attempt=None):
 
 def load_suite(path):
     """Read and check a suite file. Return (suite, sha256 of the file). Raise ValueError when a value
-    could not be used: every number is checked here, before the sweep reserves or starts anything."""
+    could not be used: every number that the sweep uses is checked here, before it reserves or starts anything.
+    `purpose` and `registered` are notes for people: they must be there, but their content is not checked."""
     data = Path(path).read_bytes()
     suite = json.loads(data)
     need = {"suite", "version", "purpose", "registered", "ardupilot", "speedup", "limits", "mission",
@@ -258,8 +259,8 @@ def classify(obs, suite, baseline):
         if crash_text or impact > scoring["crash_speed_mps"]:
             return "crash", crash_text or f"ground impact at {impact:.4f} m/s"
         if unmeasured:  # it may have been a crash: neither a landing nor any other flown result
-            return "infrastructure", ("the simulator truth was not finite at a ground contact or at the end of the "
-                                      "flight, so no speed is known for the impact")
+            return "infrastructure", ("the simulator truth was not finite at the takeoff, at a ground contact or at the "
+                                      "end of the flight, so no speed is known for the impact")
         if obs["stop"] != "complete":
             return "timeout", obs["stop_detail"] or obs["stop"]
         if abort:

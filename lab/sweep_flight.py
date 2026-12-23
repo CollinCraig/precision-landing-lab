@@ -343,6 +343,7 @@ class Flight:
         self.recent = collections.deque(maxlen=64)  # (sim_t, finite downward speed) for the touchdown speed
         self.height_t = -math.inf    # sim_t of the latest usable (finite) truth height
         self.blind = False           # the latest truth height was not usable
+        self.blind_takeoff = False   # a height was not usable while armed, before the vehicle was seen airborne
         self.blind_vd = 0.0          # fastest descent while the height was unusable, since last seen airborne
         self.last_gcs_heartbeat = 0.0
         self.telemetry_ready = False  # true when truth, estimate and heartbeat have all arrived
@@ -355,7 +356,7 @@ class Flight:
         """An observation in which nothing happened yet."""
         return {"armed_s": None, "airborne_s": None, "descent_s": None, "touchdown_s": None,
                 "disarmed_s": None, "end_s": None, "max_height_m": 0.0, "max_impact_mps": 0.0,
-                # A ground contact had no usable speed sample, or the flight ended while the heights were unusable.
+                # A ground contact had no usable speed sample, or an unusable height hid the takeoff or the end of the flight.
                 "impact_unmeasured": False,
                 "touchdown": None,  # the contact that counts as the landing (see track)
                 "final": None, "statustext": [], "events": [], "modes": [], "fault_actions": [],
@@ -403,6 +404,8 @@ class Flight:
             if self.sim_t is not None and math.isfinite(msg.vd):
                 self.recent.append((self.sim_t, msg.vd))
             self.blind = not math.isfinite(msg.alt)
+            if self.blind and self.armed and o["airborne_s"] is None:
+                self.blind_takeoff = True
             if not self.blind:
                 self.truth = (msg.lat_int / 1e7, msg.lon_int / 1e7, msg.alt, msg.vd)
                 self.track()
@@ -568,8 +571,10 @@ class Flight:
         except RunFailure as failure:
             o["stop"], o["stop_detail"] = failure.code, failure.detail
         o["end_s"] = self.sim_t
-        if self.blind and o["airborne_s"] is not None:
-            o["impact_unmeasured"] = True  # what the vehicle hit after the last usable height was never seen
+        # What an armed vehicle did after the last usable height was never seen. The same is true for a flight
+        # that was never seen airborne because the heights of its takeoff were not usable.
+        if o["armed_s"] is not None and (self.blind or (self.blind_takeoff and o["airborne_s"] is None)):
+            o["impact_unmeasured"] = True
         if self.truth is not None and self.pad is not None:
             o["final"] = dict(self.position(), height_m=self.height())
         return o
