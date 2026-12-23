@@ -342,6 +342,7 @@ class Flight:
         self.seq = None              # active mission item
         self.recent = collections.deque(maxlen=64)  # (sim_t, finite downward speed) for the touchdown speed
         self.height_t = -math.inf    # sim_t of the latest usable (finite) truth height
+        self.blind_vd = 0.0          # fastest descent while the height was unusable, since last seen airborne
         self.last_gcs_heartbeat = 0.0
         self.telemetry_ready = False  # true when truth, estimate and heartbeat have all arrived
         self.mission_msgs = collections.deque()  # MISSION_REQUEST(_INT) and MISSION_ACK, in order
@@ -402,6 +403,8 @@ class Flight:
             if math.isfinite(msg.alt):
                 self.truth = (msg.lat_int / 1e7, msg.lon_int / 1e7, msg.alt, msg.vd)
                 self.track()
+            elif math.isfinite(msg.vd):  # kept apart from `recent`, which forgets after 64 samples
+                self.blind_vd = max(self.blind_vd, msg.vd)
         elif kind == "HEARTBEAT":
             armed = bool(msg.base_mode & 128)
             if msg.custom_mode != self.mode:
@@ -451,6 +454,8 @@ class Flight:
             return
         height_before, self.height_t = self.height_t, self.sim_t
         o["max_height_m"] = max(o["max_height_m"], h)
+        if self.armed and h > 1.0:
+            self.blind_vd = 0.0  # airborne at a usable height: a speed from before is no part of the next contact
         if o["airborne_s"] is None:
             if self.armed and h > 1.0:
                 o["airborne_s"] = self.sim_t
@@ -474,11 +479,10 @@ class Flight:
         # The speeds since the last usable height count too: the contact may have been among them.
         speeds = [vd for t, vd in self.recent
                   if math.isfinite(vd) and (self.sim_t - t <= 0.5 or t > height_before)]
-        speed = max(speeds + [0.0]) if speeds else None
+        speed = max(speeds + [self.blind_vd]) if speeds else None
         if speed is None:
             o["impact_unmeasured"] = True  # unknown, and never the same as a soft contact
-        else:
-            o["max_impact_mps"] = max(o["max_impact_mps"], speed)
+        o["max_impact_mps"] = max(o["max_impact_mps"], self.blind_vd, speed or 0.0)
         # A return to the ground after the vehicle was airborne is a touchdown. It does not need the
         # nominal descent above: a vehicle that climbs to 3 m and falls is scored too. A vehicle that
         # disarmed before it touched the ground fell: it has an impact, but no touchdown.

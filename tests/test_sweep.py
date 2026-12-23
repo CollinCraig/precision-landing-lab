@@ -497,6 +497,47 @@ class TrackerTests(unittest.TestCase):
         cls, detail, _ = self.classed(f)
         self.assertEqual(cls, "crash", detail)
 
+    def blind_impact(self, samples, vd=3.5):
+        """In flight at 0.8 m, then unusable heights at 20 Hz: one sample at `vd`, `samples` at rest. Return (f, end)."""
+        f = self.flight()
+        self.feed(f, 1.0, 0.0, armed=False)
+        for t, h in ((2.0, 0.0), (3.0, 10.0), (13.0, 0.8)):
+            self.feed(f, t, h, vd=0.5)
+        self.unusable_height(f, 13.05, math.nan, vd=vd)
+        for i in range(samples):
+            self.unusable_height(f, 13.1 + 0.05 * i, math.nan, vd=0.0)
+        return f, 13.1 + 0.05 * samples
+
+    def test_a_long_run_of_unusable_heights_does_not_evict_the_impact(self):
+        """A2: 3.5 m/s, then more resting samples than the speed window holds, then the contact. It is a crash."""
+        for samples in (62, 63, 64, 500):
+            f, end = self.blind_impact(samples)
+            self.feed(f, end, 0.02, vd=0.0)
+            self.feed(f, end + 1.0, 0.0, armed=False)
+            cls, detail, _ = self.classed(f)
+            self.assertEqual((cls, f.obs["max_impact_mps"]), ("crash", 3.5), (samples, detail))
+        # A usable height below 1 m starts no new flight phase, so the impact still counts at the next contact.
+        f, end = self.blind_impact(63)
+        self.feed(f, end, 0.3, vd=0.0)
+        self.feed(f, end + 5.0, 0.02, vd=0.2)
+        self.assertEqual(self.classed(f)[0], "crash")
+
+    def test_a_fast_descent_at_unusable_heights_is_no_impact_once_airborne(self):
+        """A usable height above 1 m shows that the vehicle still flies: the soft landing after it is a landing."""
+        f, end = self.blind_impact(63)
+        self.feed(f, end, 5.0, vd=0.5)
+        self.feed(f, end + 9.0, 0.02, vd=0.4)
+        self.feed(f, end + 11.0, 0.0, armed=False)
+        self.assertEqual((self.classed(f)[0], f.obs["max_impact_mps"]), ("landed_on_pad", 0.4))
+
+    def test_an_earlier_speed_does_not_measure_a_later_contact(self):
+        """A soft speed from unusable heights is no measurement of a contact whose own speeds are all NaN."""
+        f, end = self.blind_impact(63, vd=0.4)
+        self.feed(f, end, 0.8, vd=0.4)
+        self.feed(f, end + 5.0, 0.02, vd=math.nan)
+        self.assertIsNone(f.obs["touchdown"]["speed_mps"])
+        self.assertEqual(self.classed(f)[0], "infrastructure")
+
     def test_nonfinite_heights_start_no_flight_phase_and_stay_out_of_the_record(self):
         for bad in (math.nan, math.inf, -math.inf):
             f = self.flight()
