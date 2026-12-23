@@ -131,6 +131,13 @@ Rules (enforced by `parseViewer` in `app.js`, tested in `tests/app.test.js`):
   - The last sample is not after `duration_us` (0.05 s slack for rounded
     times). For a runner `result.json`, the viewer first adds
     `t0_unix_us - started_unix_us` to the sample time when both are known.
+- The viewer plays a run on the clock of `result.json`. For a runner
+  `result.json` it adds the same offset to `series.t` and to the times of the
+  `perception` block, so a sample and an event of the same moment show at the
+  same time. A derived `result.json` already has the clock of `viewer.json`.
+  When the offset is not known (a `first-record` or `first-position` export
+  beside a runner result, without the start time in `manifest.json`), the
+  viewer shows a warning.
 - The other `source` fields and `frame` are informational.
   `source.kind: "synthetic"` shows a "synthetic" badge.
 - Unknown top-level keys are ignored (the viewer is a reader, not a validator).

@@ -51,8 +51,8 @@ async function openPage(search) {
   await settle();
   return {
     $, ctx, key: (key) => keys.keydown({ key, preventDefault() {} }),
-    async load(files) {
-      const list = Object.entries(files).map(([name, obj]) => ({ name, text: async () => JSON.stringify(obj) }));
+    async load(files, edit = (text) => text) {
+      const list = Object.entries(files).map(([name, obj]) => ({ name, text: async () => edit(JSON.stringify(obj)) }));
       $('fileInput').on.change({ target: { files: list } });
       await settle();
       assert.doesNotMatch($('banner').textContent, /Could not load/);
@@ -131,4 +131,69 @@ test('pad offsets in the HUD inset use the scale of the limit ring', async () =>
     assert.ok(drawn(limit, -0.1).includes('translate(0.0 30.0)'), 'default scale for limit ' + limit);
     assert.doesNotMatch(svg.textContent, /NaN|Infinity/);
   }
+});
+
+/* A runner replay whose viewer.json starts 3 s into the run (an older export). The altitude is the replay time. */
+const START = 1800000000000000;
+const lateExport = (over) => {
+  const series = { t: [0, 1, 2], n: [0, 1, 2], e: [0, 0, 0], d: [0, -1, -2], alt: [0, 1, 2], vz: [0, 0, 0], mode: [0, 0, 0], armed: [1, 1, 1] };
+  const shared = { schema_version: 1, run_id: 'S1', seed: 3, mode: 'truth' };
+  return {
+    'viewer.json': {
+      schema_version: 1, run_id: 'S1', modes: ['GUIDED'], series, source: { kind: 'tlog', t0: 'first-record', t0_unix_us: START + 3000000 },
+      perception: { version: 1, truth: { t: [0, 1, 2], n: [0, 0.2, 0.4], e: [0, 0, 0], d: [0, -1, -2] } },
+    },
+    'result.json': { ...shared, success: true, duration_us: 5000000, events: [{ t_us: 1000000, kind: 'ready' }, { t_us: 4000000, kind: 'at_one_metre' }], ...over },
+    'manifest.json': { ...shared, started_unix_us: START },
+  };
+};
+const seek = (page, steps) => {
+  page.key('Home');
+  for (let i = 0; i < steps; i++) page.$('scrub').on.keydown({ key: 'ArrowRight', preventDefault() {} }); // 0.5 s each
+};
+
+test('playback shows a sample and the runner event of the same moment together', async () => {
+  const page = await openPage('?view=onboard');
+  await page.load(lateExport());
+  const error = () => page.$('m3hud').all().map((e) => e.own).filter((s) => /^\d+\.\d$/.test(s))[0];
+  seek(page, 7); // 3.5 s of the run: half a second before the event
+  assert.equal(page.$('evtNow').textContent, 'Ready');
+  assert.equal(page.$('hudAlt').textContent, '0.50');
+  assert.equal(error(), '10.0', 'perception truth, in cm');
+  seek(page, 8); // 4.0 s of the run = 1.0 s of viewer.json
+  assert.equal(page.$('evtNow').textContent, 'At one metre');
+  assert.equal(page.$('hudAlt').textContent, '1.00');
+  assert.equal(error(), '20.0');
+  assert.match(page.$('timeNow').textContent, /\/ 0:05\.0$/, 'the run keeps its own duration');
+  assert.equal(page.$('eventTicks').kids[1].style.left, '80%');
+  assert.equal(page.$('bandArmed').kids[0].style.left, '60%', 'the samples start at 3 s of 5 s');
+  assert.equal(page.$('banner').textContent, '');
+});
+
+test('playback leaves a derived result on the clock of its viewer.json', async () => {
+  const page = await openPage('');
+  await page.load(lateExport({ derived: true, duration_us: 2000000, events: [{ t_us: 1000000, kind: 'at_one_metre' }] }));
+  seek(page, 1);
+  assert.equal(page.$('evtNow').textContent, '');
+  seek(page, 2);
+  assert.equal(page.$('evtNow').textContent, 'At one metre');
+  assert.equal(page.$('hudAlt').textContent, '1.00');
+  assert.match(page.$('timeNow').textContent, /\/ 0:02\.0$/);
+});
+
+test('a runner result without the start of the run gives a clock warning', async () => {
+  const page = await openPage('');
+  const files = lateExport();
+  delete files['manifest.json'];
+  await page.load(files);
+  assert.match(page.$('banner').textContent, /start of this run is not known/);
+});
+
+test('the header and the cinematic card show a uint64 seed as the file has it', async () => {
+  const page = await openPage('');
+  const files = lateExport();
+  await page.load(files, (text) => text.replace('"seed":3', '"seed":9007199254740993'));
+  assert.match(page.$('results').textContent, /Seed 9007199254740993/);
+  page.key('k');
+  assert.match(page.$('cine').textContent, /seed 9007199254740993/);
 });

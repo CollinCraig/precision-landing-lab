@@ -209,7 +209,7 @@
     const scenario = (result && result.scenario && result.scenario.name) || (manifest && manifest.scenario && manifest.scenario.name);
     if (scenario) rows.push({ k: 'Scenario', v: String(scenario) });
     if (result && isNum(result.duration_us)) rows.push({ k: 'Duration', v: (result.duration_us / 1e6).toFixed(1) + ' s' });
-    if (result && isNum(result.seed)) rows.push({ k: 'Seed', v: String(result.seed) });
+    if (result && isNum(result.seed)) rows.push({ k: 'Seed', v: seedText(result) });
     if (result && result.failure_reason && typeof result.failure_reason === 'object') {
       rows.push({ k: 'Failure', v: String(result.failure_reason.code), tone: 'bad' });
       rows.push({ k: 'Detail', v: String(result.failure_reason.detail), tone: 'bad', wide: true });
@@ -411,6 +411,11 @@
     return obj;
   }
 
+  /** The seed as its file has it. A uint64 above 2^53 - 1 would lose its last digits as a JavaScript number. */
+  function seedText(obj) {
+    return !Number.isSafeInteger(obj.seed) && RAW_SEEDS.has(obj) ? RAW_SEEDS.get(obj) : String(obj.seed);
+  }
+
   async function fetchJson(url, optional) {
     const res = await fetch(url, { cache: 'no-store' });
     if (!res.ok) {
@@ -433,10 +438,11 @@
    * The files of one replay must be from one run. Otherwise the verdict of another run would show on this flight.
    * A run_id alone does not show that, because repeated sweeps used the same IDs again: every other fact that two
    * files both have must agree too (FORMAT.md). A field that a file does not have is not checked.
+   * Returns the seconds from time zero of the result to time zero of the viewer (0 when they are the same or not known).
    */
   function checkSameRun(viewer, result, manifest) {
     const files = [['viewer.json', viewer], ['result.json', result], ['manifest.json', manifest]].filter((f) => f[1] !== null);
-    if (files.length < 2) return;
+    if (files.length < 2) return 0;
     const ids = files.map(([name, obj]) => {
       const id = isObj(obj) ? obj.run_id : undefined;
       if (typeof id !== 'string' || !id.trim()) throw new Error(name + ' has no run_id, so nothing shows that these files are from one run');
@@ -485,12 +491,26 @@
       if (src.t0 === 'run-start') same(V, 'source.t0_unix_us', t0, M, 'started_unix_us', start);
       else if (t0 < start) differ(has(V, 'source.t0_unix_us', t0), has(M, 'started_unix_us', start) + ' (later)');
       else if (t0 > end) differ(has(V, 'source.t0_unix_us', t0), has(M, 'started_unix_us', start) + ' and ' + has(R, 'duration_us', dur) + ' (the run ended at ' + end + ')');
-      if (!derived) offset = t0 - start;
+      if (result !== null && !derived) offset = t0 - start;
     }
     const ts = viewer.series.t, last = ts.length ? ts[ts.length - 1] + offset / 1e6 : 0;
     if (dur !== null && last > dur / 1e6 + END_SLACK_S) {
       throw new Error('These files do not belong together: viewer.json has samples until ' + last.toFixed(3) + ' s, but result.json has duration_us ' + dur + ' (' + (dur / 1e6).toFixed(3) + ' s)');
     }
+    return offset / 1e6;
+  }
+
+  /** The files of one replay on one clock: that of the result, because its events and its duration count from there. */
+  function makeBundle(raw, result, manifest, label) {
+    const store = parseViewer(raw);
+    const offset = checkSameRun(raw, result, manifest);
+    if (offset) store.cols.t = store.cols.t.map((t) => t + offset);
+    // An export with its own time zero next to a runner result, without the start of the run: the offset is not known.
+    const src = isObj(raw.source) ? raw.source : {}, start = isObj(manifest) ? manifest.started_unix_us : undefined;
+    const unknown = isObj(result) && result.derived !== true && Array.isArray(result.events) && result.events.length > 0
+      && (src.t0 === 'first-record' || src.t0 === 'first-position') && !(isNum(src.t0_unix_us) && isNum(start));
+    const warning = unknown ? 'The start of this run is not known (manifest.json), so the event times can be too late or too early for the flight.' : '';
+    return { store, result, manifest, label, raw, offset, warning };
   }
 
   /** Replay: everything is already on disk. Returns {store, result, manifest, label}. */
@@ -502,9 +522,7 @@
         throw new Error(e.message + '. A run needs a viewer.json next to result.json (produced by the exporter, see viewer/FORMAT.md).');
       }
       const [result, manifest] = await Promise.all([fetchJson(urls.result, true), fetchJson(urls.manifest, true)]);
-      const store = parseViewer(raw);
-      checkSameRun(raw, result, manifest);
-      return { store, result, manifest, label: urls.dir, raw };
+      return makeBundle(raw, result, manifest, urls.dir);
     },
     async fromFiles(fileList) {
       const files = Array.from(fileList);
@@ -514,16 +532,14 @@
       if (!vf) throw new Error('Select viewer.json (and optionally result.json and manifest.json) together.');
       const read = async (f) => { if (!f) return null; try { return parseJsonText(await f.text()); } catch (e) { throw new Error(f.name + ' is not valid JSON'); } };
       const [raw, result, manifest] = await Promise.all([read(vf), read(byName['result.json']), read(byName['manifest.json'])]);
-      const store = parseViewer(raw);
-      checkSameRun(raw, result, manifest);
-      return { store, result, manifest, label: vf.name, raw };
+      return makeBundle(raw, result, manifest, vf.name);
     },
   };
   // M2+: LiveSource = { connect(url, store) } that calls store.append({t,n,e,d,alt,vz,mode,armed,state,hdg}).
 
   const api = {
     parseViewer, TelemetryStore, runLengths, niceTicks, formatTime, summarizeResult, verdictLabels, stateToken, runUrls,
-    lerpAngle, ReplaySource, luminance, contrastRatio, readableOn, fmtSigned, eventLabel,
+    lerpAngle, ReplaySource, seedText, luminance, contrastRatio, readableOn, fmtSigned, eventLabel,
   };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.PLV = api;
@@ -753,7 +769,10 @@
     state.t = 0; state.playing = false; state.lastEvt = null;
     const pr = root.PLVHud ? root.PLVHud.parsePerception(bundle.raw) : { data: null, warning: null };
     state.per = pr.data;
-    showBanner(bundle.store.length ? (pr.warning || '') : 'This run has no telemetry samples (empty series).', 'warn');
+    if (state.per && bundle.offset) { // the same clock as the samples
+      [state.per.truth, state.per.estimate, state.per.detection].forEach((b) => { if (b) b.t = b.t.map((t) => t + bundle.offset); });
+    }
+    showBanner(bundle.store.length ? [bundle.warning, pr.warning].filter(Boolean).join(' ') : 'This run has no telemetry samples (empty series).', 'warn');
     syncEmpty();
     applyCamera();
     if (state.scene) state.scene.setData(bundle.store);
@@ -869,7 +888,7 @@
     if (evt !== state.lastEvt) { state.lastEvt = evt; $('evtNow').textContent = eventLabel(evt); $('hudEvt').textContent = eventLabel(evt); }
     const chip = $('hudState');
     if (!s) { // no sample: nothing of the previous run may stay on the screen
-      ['hudAlt', 'hudVs', 'valAlt', 'valVz'].forEach((id) => { $(id).textContent = '–'; });
+      ['hudAlt', 'hudVs', 'valAlt', 'valVz'].forEach((id) => { $(id).textContent = '\u2013'; });
       ['hudState', 'hudFmode', 'hudArm'].forEach((id) => { $(id).textContent = ''; });
       chip.style.background = ''; chip.style.color = '';
       $('hudArm').className = '';
@@ -1088,7 +1107,7 @@
     const rows = sum.rows.filter((r) => !/^(Detail|Tlog records)$/.test(r.k)).slice(0, 8).map((r) => ({ k: r.k + (r.derived ? ' *' : ''), v: r.v }));
     return {
       title: { ey: 'PRECISION LANDING LAB', tt: 'Rooftop vertiport landing', sb: 'Simulation · procedural city, not a real place' },
-      run: { ey: 'RUN', tt: runId, sb: [scen, sum.mode ? 'mode ' + sum.mode : '', isNum(res.seed) ? 'seed ' + res.seed : '', synthetic ? 'synthetic data' : ''].filter(Boolean).join(' · ') },
+      run: { ey: 'RUN', tt: runId, sb: [scen, sum.mode ? 'mode ' + sum.mode : '', isNum(res.seed) ? 'seed ' + seedText(res) : '', synthetic ? 'synthetic data' : ''].filter(Boolean).join(' · ') },
       result: { ey: vl.resultEy, tt: vtxt + (fr ? ' · ' + fr.replace(/_/g, ' ') : ''), sb: metrics.join(' · '), tone },
       outro: {
         ey: 'PRECISION LANDING LAB · REPLAY', tt: runId, verdict: vtxt + (fr ? ' · ' + fr.replace(/_/g, ' ').toUpperCase() : ''), tone, rows,
