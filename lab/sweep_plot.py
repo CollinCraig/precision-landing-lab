@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import sweep_flight, vehicle_log
 from .sweep import (CLASSES, FAULT_KINDS, PLAN_FORMAT, REGISTRY, RUN_FORMAT, SUMMARY_FORMAT, refuse_protected,
-                    run_name, wilson)
+                    run_name, valid_attempt, wilson)
 
 FORMATS = (1, 2, 3)
 ATTRIBUTIONS = ("lua", "unattributed", "baseline", "unknown")
@@ -308,8 +308,8 @@ def _match_attempt(records, plan):
     plan is a part of it, so a record of another sweep of the same suite and seeds is refused, also when the
     summary was changed with it or is absent. Plans from before the token have none and are not checked."""
     attempt = plan["attempt"]
-    if not isinstance(attempt, str) or not attempt:
-        raise ValueError(f"sweep-plan.json has an attempt token that is not a text: {attempt!r}")
+    if not valid_attempt(attempt):
+        raise ValueError(f"sweep-plan.json has an attempt token that is not 8 hexadecimal characters: {attempt!r}")
     suite = {"suite": plan["suite"]["name"], "version": plan["suite"]["version"]}
     for record in records:
         want = run_name(suite, plan["arm"], record["seed"], attempt)

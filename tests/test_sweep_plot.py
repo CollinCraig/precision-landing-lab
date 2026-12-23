@@ -339,8 +339,10 @@ class StatisticsTests(unittest.TestCase):
                     self.assertEqual(self.stats(folder, allow_partial=not summary)["runs"], 1)
                 else:
                     self.refused(folder, "does not belong to this sweep", allow_partial=not summary)
-        self.edit(folder, "sweep-plan.json", lambda plan: plan.update(attempt=None))
-        self.refused(folder, "attempt token", allow_partial=True)
+        for bad in (None, "", "aaaaaaa", "aaaaaaaaa", "AAAAAAAA", "aaaaaaag", "aaaaaaaa\n", 12345678):
+            self.edit(folder, "sweep-plan.json", lambda plan: plan.update(attempt=bad))
+            with self.assertRaisesRegex(ValueError, "not 8 hexadecimal characters", msg=repr(bad)):
+                self.stats(folder, allow_partial=True)
 
     def test_records_must_match_the_plan_of_their_sweep(self):
         extra = self.tmp / "extra"

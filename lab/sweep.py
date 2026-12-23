@@ -73,6 +73,11 @@ def run_name(suite, arm, seed, attempt=None):
     return f"{suite['suite']}-v{suite['version']}-{arm}-s{seed}" + ("" if attempt is None else f"-a{attempt}")
 
 
+def valid_attempt(token):
+    """True for an attempt token as a sweep makes it: 8 lower-case hexadecimal characters."""
+    return isinstance(token, str) and re.fullmatch(rf"[0-9a-f]{{{ATTEMPT_CHARS}}}", token) is not None
+
+
 def load_suite(path):
     """Read and check a suite file. Return (suite, sha256 of the file). Raise ValueError when a value
     could not be used: every number that the sweep uses is checked here, before it reserves or starts anything.
