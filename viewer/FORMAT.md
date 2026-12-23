@@ -138,6 +138,11 @@ Rules (enforced by `parseViewer` in `app.js`, tested in `tests/app.test.js`):
   When the offset is not known (a `first-record` or `first-position` export
   beside a runner result, without the start time in `manifest.json`), the
   viewer shows a warning.
+- The viewer rounds every time to a whole microsecond, the unit of
+  `result.json`, before it compares two times.
+- Before the first sample the viewer shows events but no telemetry: the HUD
+  values are empty and the drone is hidden. The `perception` streams each start
+  at their own first time in the same way.
 - The other `source` fields and `frame` are informational.
   `source.kind: "synthetic"` shows a "synthetic" badge.
 - Unknown top-level keys are ignored (the viewer is a reader, not a validator).

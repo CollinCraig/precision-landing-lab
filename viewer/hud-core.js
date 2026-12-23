@@ -242,11 +242,11 @@
     while (lo <= hi) { const mid = (lo + hi) >> 1; if (a[mid] <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1; }
     return ans;
   }
-  /** Linear interpolation of numeric columns at t (clamped at the ends); null if empty. */
+  /** Linear interpolation of numeric columns at t (the last row holds); null if empty or before the first row. */
   function interpAt(block, keys, t) {
     if (!block || !block.length) return null;
-    let i = lastAtOrBefore(block.t, t);
-    if (i < 0) i = 0;
+    const i = lastAtOrBefore(block.t, t);
+    if (i < 0) return null;
     const j = Math.min(i + 1, block.length - 1);
     const f = j > i && t > block.t[i] ? Math.min(1, (t - block.t[i]) / (block.t[j] - block.t[i] || 1)) : 0;
     const o = { index: i };
@@ -310,7 +310,7 @@
     if (per && per.detection) {
       const i = lastAtOrBefore(per.detection.t, inp.t);
       const rate = per.camera.rate_hz || 30;
-      if (i >= 0 && inp.t - per.detection.t[i] <= 2 / rate && per.detection.corners[i]) {
+      if (i >= 0 && inp.t - per.detection.t[i] <= 2 / rate + 1e-6 && per.detection.corners[i]) {
         const c = per.detection.corners[i];
         det = { corners: [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]], margin: per.detection.margin ? per.detection.margin[i] : null };
       }

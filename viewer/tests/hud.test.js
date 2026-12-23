@@ -150,6 +150,9 @@ test('estimateAt holds the last tick; interpAt interpolates truth', () => {
   assert.equal(e.valid, true); assert.equal(e.confidence, 0.8); near(e.age, 0.2, 1e-9);
   const tr = H.interpAt(per.truth, ['n', 'd'], 1.5);
   near(tr.n, 0.27, 1e-9); near(tr.d, -2, 1e-9);
+  const first = per.truth.t[0];
+  assert.equal(H.interpAt(per.truth, ['n'], first - 0.001), null, 'nothing before the first tick');
+  assert.equal(H.interpAt(per.truth, ['n'], first).n, per.truth.n[0]);
 });
 
 test('offsetHistory samples the last window at a fixed step', () => {

@@ -32,7 +32,7 @@ class El {
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(setImmediate); };
 
 /** Boot the real page scripts. The 3D world is the only part that is replaced. */
-async function openPage(search) {
+async function openPage(search, served = {}) { // served: the files of ?run=
   const ids = {}, keys = {};
   const $ = (id) => (ids[id] = ids[id] || new El(id));
   $('sceneCard').clientWidth = 1280; $('sceneCard').clientHeight = 720;
@@ -45,7 +45,11 @@ async function openPage(search) {
     navigator: { userAgent: '' }, localStorage: { getItem: () => null, setItem() {} },
     getComputedStyle: () => ({ getPropertyValue: () => '#123456' }),
     ResizeObserver: class { observe() {} }, requestAnimationFrame() {},
-    fetch: async (url) => (url === 'scene/city.json' ? { ok: true, json: async () => JSON.parse(read('scene', 'city.json')) } : { ok: false, status: 404 }),
+    fetch: async (url) => {
+      if (url === 'scene/city.json') return { ok: true, json: async () => JSON.parse(read('scene', 'city.json')) };
+      const file = served[url.split('/').pop()];
+      return file ? { ok: true, text: async () => JSON.stringify(file) } : { ok: false, status: 404 };
+    },
   });
   for (const f of ['world-core.js', 'hud-core.js', 'cine-core.js', 'present.js', 'app.js']) vm.runInContext(read(f), ctx, { filename: f });
   await settle();
@@ -152,10 +156,15 @@ const seek = (page, steps) => {
   for (let i = 0; i < steps; i++) page.$('scrub').on.keydown({ key: 'ArrowRight', preventDefault() {} }); // 0.5 s each
 };
 
+/** The big number of the horizontal error panel, in cm; undefined when the panel has no value. */
+const errorOf = (page) => page.$('m3hud').all().map((e) => e.own).filter((s) => /^\d+\.\d$/.test(s))[0];
+/** The points of the error sparkline: the only polyline of the HUD. */
+const history = (page) => page.$('m3hud').all().filter((e) => e.tagName === 'polyline').map((e) => e.attrs.points || '').join('');
+
 test('playback shows a sample and the runner event of the same moment together', async () => {
   const page = await openPage('?view=onboard');
   await page.load(lateExport());
-  const error = () => page.$('m3hud').all().map((e) => e.own).filter((s) => /^\d+\.\d$/.test(s))[0];
+  const error = () => errorOf(page);
   seek(page, 7); // 3.5 s of the run: half a second before the event
   assert.equal(page.$('evtNow').textContent, 'Ready');
   assert.equal(page.$('hudAlt').textContent, '0.50');
@@ -187,6 +196,14 @@ test('a runner result without the start of the run gives a clock warning', async
   delete files['manifest.json'];
   await page.load(files);
   assert.match(page.$('banner').textContent, /start of this run is not known/);
+  for (const events of [[], undefined]) { // the duration has the same unknown offset
+    files['result.json'].events = events;
+    await page.load(files);
+    assert.match(page.$('banner').textContent, /start of this run is not known/);
+  }
+  files['result.json'].derived = true;
+  await page.load(files);
+  assert.equal(page.$('banner').textContent, '', 'a derived result has the clock of viewer.json');
 });
 
 test('the header and the cinematic card show a uint64 seed as the file has it', async () => {
@@ -196,4 +213,68 @@ test('the header and the cinematic card show a uint64 seed as the file has it', 
   assert.match(page.$('results').textContent, /Seed 9007199254740993/);
   page.key('k');
   assert.match(page.$('cine').textContent, /seed 9007199254740993/);
+});
+
+test('nothing of the telemetry shows before its first sample, but the events do', async () => {
+  const page = await openPage('?view=onboard');
+  const files = lateExport();
+  const { series, perception } = files['viewer.json'];
+  series.alt = [8, 9, 10]; series.d = [-8, -9, -10];
+  perception.truth.n = [0.5, 0.6, 0.7];
+  await page.load(files);
+  const empty = (when) => {
+    for (const id of ['hudState', 'hudFmode', 'hudArm']) assert.equal(page.$(id).textContent, '', id + ' at ' + when);
+    for (const id of ['hudAlt', 'hudVs', 'valAlt', 'valVz']) assert.equal(page.$(id).textContent, '\u2013', id + ' at ' + when);
+    assert.equal(errorOf(page), undefined, 'error at ' + when);
+    assert.equal(history(page), '', 'sparkline at ' + when);
+    assert.doesNotMatch(page.$('m3hud').textContent, /NaN|undefined/);
+  };
+  empty('load');
+  for (const [steps, evt] of [[0, ''], [2, 'Ready'], [5, 'Ready']]) { // 0 s, 1 s and 2.5 s; the telemetry starts at 3 s
+    seek(page, steps);
+    empty(steps / 2 + ' s');
+    assert.equal(page.$('evtNow').textContent, evt);
+  }
+  seek(page, 6);
+  assert.equal(page.$('hudAlt').textContent, '8.00');
+  assert.equal(page.$('hudArm').textContent, 'ARMED');
+  assert.equal(errorOf(page), '50.0');
+  assert.equal(history(page).split(' ').length, 1, 'the sparkline starts at the first value');
+  seek(page, 1); // back again
+  empty('0.5 s after scrubbing back');
+});
+
+test('a truth stream that starts after the telemetry shows no value before its own start', async () => {
+  const page = await openPage('?view=onboard');
+  const files = lateExport();
+  files['viewer.json'].perception.truth = { t: [1, 2], n: [0.5, 0.5], e: [0, 0], d: [-1, -2] };
+  files['viewer.json'].series.n = [0.1, 0.1, 0.1];
+  await page.load(files);
+  seek(page, 7);
+  assert.equal(errorOf(page), '10.0');
+  assert.match(page.$('m3hud').textContent, /HORIZONTAL ERROR · TELEMETRY/);
+  seek(page, 8);
+  assert.equal(errorOf(page), '50.0');
+  assert.match(page.$('m3hud').textContent, /HORIZONTAL ERROR · TRUTH/);
+});
+
+test('a sample, a perception tick and an event of the same microsecond show together', async () => {
+  // offset + sample time = event time; as numbers 0.1 + 0.2 is not 0.3, and 1.1 + 2.2 is not 3.3
+  for (const [offset, tick, at] of [[100000, 0.2, '0.3'], [1100000, 2.2, '3.3'], [0, 0.1 + 0.2, '0.3'], [700000, 0.1, '0.8']]) {
+    const t_us = Math.round(at * 1e6), files = lateExport({ events: [{ t_us, kind: 'armed' }] });
+    const viewer = files['viewer.json'];
+    viewer.source.t0_unix_us = START + offset;
+    Object.assign(viewer.series, { t: [0, tick, tick + 0.5], armed: [0, 1, 1], n: [0, 0, 0], d: [-5, -5, -5], alt: [5, 5, 5] });
+    const corners = [[1, 1, 9, 1, 9, 9, 1, 9]];
+    viewer.perception = { version: 1, estimate: { t: [tick], valid: [1], confidence: [0.9], n: [0], e: [0], source: 'tag' }, detection: { t: [tick], margin: [77], corners } };
+    const page = await openPage('?view=onboard&run=x&t=' + at, files);
+    assert.equal(page.$('timeNow').textContent.split(' ')[0], '0:0' + at);
+    const shown = [page.$('hudArm').textContent, page.$('evtNow').textContent, /estimate src = tag/.test(page.$('m3hud').textContent), /dm 77/.test(page.$('m3hud').textContent)];
+    assert.deepEqual(shown, ['ARMED', 'Armed', true, true], offset + ' us + ' + tick + ' s');
+    // one microsecond earlier none of them shows
+    const before = await openPage('?view=onboard&run=x&t=' + (t_us - 1) / 1e6, files);
+    assert.equal(before.$('hudArm').textContent, 'DISARMED');
+    assert.equal(before.$('evtNow').textContent, '');
+    assert.doesNotMatch(before.$('m3hud').textContent, /estimate src = tag|dm 77/);
+  }
 });

@@ -130,6 +130,8 @@
       }
       return ans;
     }
+    /** The sample at time t, or null before the first one: playback never shows a value that was not measured yet. */
+    liveAt(t) { return this.length && t >= this.cols.t[0] ? this.sampleAt(t) : null; }
     /** Interpolated sample at time t; step values (mode, armed, state) hold. */
     sampleAt(t) {
       const n = this.length;
@@ -438,7 +440,7 @@
    * The files of one replay must be from one run. Otherwise the verdict of another run would show on this flight.
    * A run_id alone does not show that, because repeated sweeps used the same IDs again: every other fact that two
    * files both have must agree too (FORMAT.md). A field that a file does not have is not checked.
-   * Returns the seconds from time zero of the result to time zero of the viewer (0 when they are the same or not known).
+   * Returns the microseconds from time zero of the result to time zero of the viewer (0 when they are the same or not known).
    */
   function checkSameRun(viewer, result, manifest) {
     const files = [['viewer.json', viewer], ['result.json', result], ['manifest.json', manifest]].filter((f) => f[1] !== null);
@@ -497,20 +499,26 @@
     if (dur !== null && last > dur / 1e6 + END_SLACK_S) {
       throw new Error('These files do not belong together: viewer.json has samples until ' + last.toFixed(3) + ' s, but result.json has duration_us ' + dur + ' (' + (dur / 1e6).toFixed(3) + ' s)');
     }
-    return offset / 1e6;
+    return offset;
   }
+
+  /**
+   * A replay time in seconds as a whole number of microseconds, plus an offset in microseconds. Every time of a
+   * replay goes through this, so equal moments are equal numbers: 0.1 + 0.2 is not 300000 / 1e6 without it.
+   */
+  function onClock(t, offsetUs) { return (Math.round(t * 1e6) + Math.round(offsetUs || 0)) / 1e6; }
 
   /** The files of one replay on one clock: that of the result, because its events and its duration count from there. */
   function makeBundle(raw, result, manifest, label) {
     const store = parseViewer(raw);
-    const offset = checkSameRun(raw, result, manifest);
-    if (offset) store.cols.t = store.cols.t.map((t) => t + offset);
+    const offsetUs = checkSameRun(raw, result, manifest);
+    store.cols.t = store.cols.t.map((t) => onClock(t, offsetUs));
     // An export with its own time zero next to a runner result, without the start of the run: the offset is not known.
     const src = isObj(raw.source) ? raw.source : {}, start = isObj(manifest) ? manifest.started_unix_us : undefined;
-    const unknown = isObj(result) && result.derived !== true && Array.isArray(result.events) && result.events.length > 0
+    const unknown = isObj(result) && result.derived !== true
       && (src.t0 === 'first-record' || src.t0 === 'first-position') && !(isNum(src.t0_unix_us) && isNum(start));
-    const warning = unknown ? 'The start of this run is not known (manifest.json), so the event times can be too late or too early for the flight.' : '';
-    return { store, result, manifest, label, raw, offset, warning };
+    const warning = unknown ? 'The start of this run is not known (manifest.json), so the times of result.json can be too late or too early for the flight.' : '';
+    return { store, result, manifest, label, raw, offsetUs, warning };
   }
 
   /** Replay: everything is already on disk. Returns {store, result, manifest, label}. */
@@ -760,17 +768,17 @@
     state.result = bundle.result;
     state.manifest = bundle.manifest;
     const res = bundle.result;
-    const resDur = res && isNum(res.duration_us) ? res.duration_us / 1e6 : 0;
+    const resDur = res && isNum(res.duration_us) ? onClock(res.duration_us / 1e6) : 0;
     state.dur = Math.max(resDur, bundle.store.endTime, 0.001);
     state.events = (res && Array.isArray(res.events) ? res.events : []).filter((e) => e && isNum(e.t_us)).map((e) => ({
-      t: e.t_us / 1e6, kind: String(e.kind), failed: e.kind === 'run_failed',
+      t: onClock(e.t_us / 1e6), kind: String(e.kind), failed: e.kind === 'run_failed',
     }));
     state.summary = summarizeResult(res, bundle.manifest, bundle.store);
     state.t = 0; state.playing = false; state.lastEvt = null;
     const pr = root.PLVHud ? root.PLVHud.parsePerception(bundle.raw) : { data: null, warning: null };
     state.per = pr.data;
-    if (state.per && bundle.offset) { // the same clock as the samples
-      [state.per.truth, state.per.estimate, state.per.detection].forEach((b) => { if (b) b.t = b.t.map((t) => t + bundle.offset); });
+    if (state.per) { // the same clock as the samples
+      [state.per.truth, state.per.estimate, state.per.detection].forEach((b) => { if (b) b.t = b.t.map((t) => onClock(t, bundle.offsetUs)); });
     }
     showBanner(bundle.store.length ? [bundle.warning, pr.warning].filter(Boolean).join(' ') : 'This run has no telemetry samples (empty series).', 'warn');
     syncEmpty();
@@ -857,7 +865,7 @@
     b.disabled = !state.store.length;
     document.querySelectorAll('#speeds button').forEach((x) => x.setAttribute('aria-pressed', String(+x.dataset.speed === state.speed)));
   }
-  function setTime(t) { if (state.cine) stopCine(); state.t = Math.min(Math.max(t, 0), state.dur); render(); syncPlayButton(); }
+  function setTime(t) { if (state.cine) stopCine(); state.t = onClock(Math.min(Math.max(t, 0), state.dur)); render(); syncPlayButton(); }
   function togglePlay() {
     if (!state.store.length) return;
     if (state.cine) {
@@ -874,7 +882,7 @@
   function setSpeed(s) { state.speed = s; syncPlayButton(); }
 
   function render() {
-    const s = state.store.sampleAt(state.t);
+    const s = state.store.liveAt(state.t);
     const f = state.dur ? state.t / state.dur : 0;
     document.documentElement.style.setProperty('--f', String(f));
     const T = formatTime(state.t);
@@ -884,10 +892,10 @@
     $('scrub').setAttribute('aria-valuemax', state.dur.toFixed(1));
     $('scrub').setAttribute('aria-valuetext', T);
     let evt = '';
-    for (const e of state.events) if (e.t <= state.t + 1e-9) evt = e.kind;
+    for (const e of state.events) if (e.t <= state.t) evt = e.kind;
     if (evt !== state.lastEvt) { state.lastEvt = evt; $('evtNow').textContent = eventLabel(evt); $('hudEvt').textContent = eventLabel(evt); }
     const chip = $('hudState');
-    if (!s) { // no sample: nothing of the previous run may stay on the screen
+    if (!s) { // no sample (yet): no value of the previous run or of a later moment may show
       ['hudAlt', 'hudVs', 'valAlt', 'valVz'].forEach((id) => { $(id).textContent = '\u2013'; });
       ['hudState', 'hudFmode', 'hudArm'].forEach((id) => { $(id).textContent = ''; });
       chip.style.background = ''; chip.style.color = '';
@@ -924,7 +932,7 @@
       return;
     }
     if (state.playing) {
-      state.t += dt * state.speed;
+      state.t = onClock(state.t + dt * state.speed);
       if (state.t >= state.dur) { state.t = state.dur; state.playing = false; syncPlayButton(); }
       render();
     }
@@ -1083,8 +1091,9 @@
       padYawDeg: state.city ? state.city.vertiport.pad.yaw_deg : 0, tagSize: Hc.TAG_BLACK_M, mountUp: Hc.CAMERA_DEFAULT.mount_up_m,
     });
     if (needHud) {
-      const tr = state.per && state.per.truth;
-      const pos = tr ? (tt) => Hc.interpAt(tr, ['n', 'e'], tt) : (tt) => st.sampleAt(tt);
+      // the source that the model shows, and nothing from before its first value
+      const tr = m.posSrc === 'truth' ? state.per.truth : null;
+      const pos = (tt) => (tr ? Hc.interpAt(tr, ['n', 'e'], onClock(tt)) : st.liveAt(onClock(tt)));
       pres.hud3.update(m, { t: state.t, runId: $('runId').textContent, hist: Hc.offsetHistory(pos, pad, state.t, 10, 0.2) });
     }
     if (needPip) pres.pipOv.update(m);
@@ -1150,7 +1159,7 @@
     }
     if (d.pip !== k.pip) { k.pip = d.pip; layoutViews(); }
     if ((d.phase === 'end') !== wasEnd) syncPlayButton();
-    state.t = d.t;
+    state.t = onClock(d.t);
     render();
   }
 

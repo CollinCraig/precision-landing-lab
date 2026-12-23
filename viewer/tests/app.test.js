@@ -47,6 +47,9 @@ test('sampleAt interpolates numbers, holds steps, wraps heading', () => {
   assert.equal(a.mode, 0);          // step value from the earlier sample
   assert.ok(Math.abs(a.hdg - 0) < 1e-9 || Math.abs(a.hdg - 360) < 1e-9); // 350 -> 10 passes through north
   assert.equal(s.sampleAt(-5).index, 0);
+  assert.equal(s.liveAt(-5), null, 'playback shows nothing before the first sample');
+  assert.equal(s.liveAt(0).index, 0);
+  assert.equal(new P.TelemetryStore().liveAt(0), null);
   assert.equal(s.sampleAt(99).alt, 2);
 });
 

@@ -32,7 +32,7 @@ Alternative without a server: open `viewer/index.html`, select "Load files…", 
 
 - The default time zero depends on the folder of the tlog:
   - A run directory (a `manifest.json` is beside the tlog): the start of the run, `started_unix_us` in the manifest. The events in the run's own `result.json` use the same clock. The default run ID is then the one in the manifest.
-  - Any other folder: the first tlog record. The replay then starts with a still period before the first position sample.
+  - Any other folder: the first tlog record. The replay then starts with a period without telemetry values, until the first position sample.
 - `--t0 run-start`: ask for the start of the run. The exporter stops with an error when there is no manifest.
 - `--t0 first-record`: time zero is the first tlog record, also in a run directory.
 - `--t0 first-position`: time zero is the first position sample. The exporter drops earlier events and prints how many.
