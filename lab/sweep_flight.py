@@ -340,7 +340,8 @@ class Flight:
         self.armed = False
         self.prearm_ok = False
         self.seq = None              # active mission item
-        self.recent = collections.deque(maxlen=64)  # (sim_t, downward speed) for the touchdown speed
+        self.recent = collections.deque(maxlen=64)  # (sim_t, finite downward speed) for the touchdown speed
+        self.height_t = -math.inf    # sim_t of the latest usable (finite) truth height
         self.last_gcs_heartbeat = 0.0
         self.telemetry_ready = False  # true when truth, estimate and heartbeat have all arrived
         self.mission_msgs = collections.deque()  # MISSION_REQUEST(_INT) and MISSION_ACK, in order
@@ -352,6 +353,7 @@ class Flight:
         """An observation in which nothing happened yet."""
         return {"armed_s": None, "airborne_s": None, "descent_s": None, "touchdown_s": None,
                 "disarmed_s": None, "end_s": None, "max_height_m": 0.0, "max_impact_mps": 0.0,
+                "impact_unmeasured": False,  # a ground contact had no usable speed sample
                 "touchdown": None,  # the contact that counts as the landing (see track)
                 "final": None, "statustext": [], "events": [], "modes": [], "fault_actions": [],
                 "takeover": None,  # GUIDED seen in flight: a hint only, never credit (see attribution)
@@ -393,10 +395,13 @@ class Flight:
             self.sim_t = msg.time_boot_ms / 1000.0
             self.estimate = (msg.lat / 1e7, msg.lon / 1e7, msg.relative_alt / 1000.0)
         elif kind == "SIM_STATE":
-            self.truth = (msg.lat_int / 1e7, msg.lon_int / 1e7, msg.alt, msg.vd)
-            if self.sim_t is not None:
+            # NaN and Inf are no measurements. A comparison with NaN is always false, so one that got
+            # past this point could slip through a threshold or hide a real value in max().
+            if self.sim_t is not None and math.isfinite(msg.vd):
                 self.recent.append((self.sim_t, msg.vd))
-            self.track()
+            if math.isfinite(msg.alt):
+                self.truth = (msg.lat_int / 1e7, msg.lon_int / 1e7, msg.alt, msg.vd)
+                self.track()
         elif kind == "HEARTBEAT":
             armed = bool(msg.base_mode & 128)
             if msg.custom_mode != self.mode:
@@ -442,8 +447,9 @@ class Flight:
     def track(self):
         """Follow the truth height: airborne, descent start and touchdown."""
         o, h = self.obs, self.height()
-        if h is None or self.sim_t is None:
+        if h is None or not math.isfinite(h) or self.sim_t is None:
             return
+        height_before, self.height_t = self.height_t, self.sim_t
         o["max_height_m"] = max(o["max_height_m"], h)
         if o["airborne_s"] is None:
             if self.armed and h > 1.0:
@@ -465,8 +471,14 @@ class Flight:
             return
         # The hardest contact of the whole flight, whatever the vehicle did next: a bounce, a new landing
         # or a disarm in the air does not undo an impact.
-        speed = max([vd for t, vd in self.recent if self.sim_t - t <= 0.5] + [0.0])
-        o["max_impact_mps"] = max(o["max_impact_mps"], speed)
+        # The speeds since the last usable height count too: the contact may have been among them.
+        speeds = [vd for t, vd in self.recent
+                  if math.isfinite(vd) and (self.sim_t - t <= 0.5 or t > height_before)]
+        speed = max(speeds + [0.0]) if speeds else None
+        if speed is None:
+            o["impact_unmeasured"] = True  # unknown, and never the same as a soft contact
+        else:
+            o["max_impact_mps"] = max(o["max_impact_mps"], speed)
         # A return to the ground after the vehicle was airborne is a touchdown. It does not need the
         # nominal descent above: a vehicle that climbs to 3 m and falls is scored too. A vehicle that
         # disarmed before it touched the ground fell: it has an impact, but no touchdown.

@@ -188,7 +188,10 @@ def classify(obs, suite, baseline):
 
     crash_text, abort, failsafe = first("crash"), first("abort"), first("failsafe")
     # The hardest contact of the flight, not only the final touchdown: a hard impact stays a crash after a bounce.
-    impact = max(obs["max_impact_mps"], touchdown["speed_mps"] if touchdown else 0.0)
+    speeds = [obs["max_impact_mps"]] + ([touchdown["speed_mps"]] if touchdown else [])
+    measured = [speed for speed in speeds if speed is not None and math.isfinite(speed)]
+    impact = max(measured, default=0.0)
+    unmeasured = obs["impact_unmeasured"] or len(measured) < len(speeds)
     if failsafe is None and baseline and obs["armed_s"] is not None and any(
             mode != sweep_flight.AUTO for t, mode in obs["modes"] if t is not None and t > obs["armed_s"]):
         failsafe = "the autopilot left AUTO during the baseline mission"
@@ -206,6 +209,8 @@ def classify(obs, suite, baseline):
             return "not_armed", obs["stop_detail"] or "the vehicle did not arm"
         if crash_text or impact > scoring["crash_speed_mps"]:
             return "crash", crash_text or f"ground impact at {impact:.4f} m/s"
+        if unmeasured:  # it may have been a crash: neither a landing nor any other flown result
+            return "infrastructure", "a ground contact has no usable speed (the simulator truth was not finite)"
         if obs["stop"] != "complete":
             return "timeout", obs["stop_detail"] or obs["stop"]
         if abort:

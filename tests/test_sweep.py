@@ -422,6 +422,103 @@ class TrackerTests(unittest.TestCase):
         self.feed(f, 14.2, 0.0, armed=False)
         self.assertEqual(self.classed(f)[::2], ("landed_on_pad", "on_pad"))
 
+    def test_a_nonfinite_speed_does_not_hide_a_hard_impact(self):
+        """A2: a NaN or Inf speed before two 3.5 m/s samples, a bounce and a soft touchdown. It is a crash."""
+        for bad in (math.nan, math.inf, -math.inf):
+            f = self.flight()
+            self.feed(f, 1.0, 0.0, armed=False)
+            for t, h, vd in ((2.0, 0.0, 0.0), (3.0, 10.0, 0.0), (8.9, 0.8, bad), (9.0, 0.5, 3.5), (9.1, 0.05, 3.5),
+                             (9.6, 1.5, -1.0), (12.0, 0.4, 0.4), (13.0, 0.02, 0.4)):
+                self.feed(f, t, h, vd=vd)
+            self.feed(f, 15.0, 0.0, armed=False)
+            self.assertEqual(f.obs["max_impact_mps"], 3.5, bad)
+            self.assertEqual(f.obs["touchdown"]["speed_mps"], 0.4)
+            cls, detail, _ = self.classed(f)
+            self.assertEqual(cls, "crash", detail)
+
+    def test_an_infinite_speed_is_not_an_impact(self):
+        f = self.flight()
+        self.feed(f, 1.0, 0.0, armed=False)
+        for t, h, vd in ((2.0, 0.0, 0.0), (3.0, 10.0, 0.0), (12.8, 0.4, math.inf), (13.0, 0.02, 0.4)):
+            self.feed(f, t, h, vd=vd)
+        self.feed(f, 15.0, 0.0, armed=False)
+        self.assertEqual(f.obs["max_impact_mps"], 0.4)
+        self.assertEqual(self.classed(f)[0], "landed_on_pad")
+
+    def test_a_contact_without_any_usable_speed_is_not_scored_as_soft(self):
+        """Every speed before the contact is NaN: the impact is unknown, so the run is no landing and no crash."""
+        f = self.flight()
+        self.feed(f, 1.0, 0.0, armed=False)
+        for t, h, vd in ((2.0, 0.0, 0.0), (3.0, 10.0, 0.0), (12.0, 0.8, math.nan), (13.0, 0.02, math.nan)):
+            self.feed(f, t, h, vd=vd)
+        self.feed(f, 15.0, 0.0, armed=False)  # at rest, with a usable speed again
+        self.assertIsNone(f.obs["touchdown"]["speed_mps"])
+        cls, detail, _ = self.classed(f)
+        self.assertEqual(cls, "infrastructure", detail)
+        self.assertIn("speed", detail)
+        json.dumps(f.obs, allow_nan=False)
+        # A hard contact that was measured is still a crash.
+        f.obs["max_impact_mps"] = 3.5
+        self.assertEqual(self.classed(f)[0], "crash")
+
+    def test_a_nonfinite_height_is_never_a_contact(self):
+        """A3: NaN height at 13.9 s, disarmed at 14.0 s, on the pad at 14.2 s. The vehicle fell: no landing."""
+        for bad in (math.nan, math.inf, -math.inf):
+            f = self.flight()
+            self.feed(f, 1.0, 0.0, armed=False)
+            for t, h in ((2.0, 0.0), (3.0, 10.0), (13.0, 0.8)):
+                self.feed(f, t, h, vd=0.5)
+            self.unusable_height(f, 13.9, bad)
+            self.assertIsNone(f.obs["touchdown_s"], bad)
+            self.feed(f, 14.0, 0.3, vd=0.5, armed=False)
+            self.feed(f, 14.2, 0.02, vd=0.5, armed=False)
+            self.assertEqual(self.classed(f)[::2], ("no_touchdown", None))
+            self.assertEqual((f.obs["touchdown_s"], f.obs["max_height_m"]), (None, 10.0))
+        # Without the disarm in the air the next usable height is the touchdown.
+        f = self.flight()
+        self.feed(f, 1.0, 0.0, armed=False)
+        for t, h in ((2.0, 0.0), (3.0, 10.0), (13.0, 0.8)):
+            self.feed(f, t, h, vd=0.5)
+        self.unusable_height(f, 13.9, math.nan)
+        self.feed(f, 14.0, 0.02, vd=0.5)
+        self.feed(f, 14.2, 0.0, armed=False)
+        self.assertEqual((self.classed(f)[0], f.obs["touchdown_s"]), ("landed_on_pad", 14.0))
+
+    def test_an_impact_during_unusable_heights_counts(self):
+        """The heights go NaN for longer than the 0.5 s speed window while the vehicle hits at 3.5 m/s."""
+        f = self.flight()
+        self.feed(f, 1.0, 0.0, armed=False)
+        for t, h in ((2.0, 0.0), (3.0, 10.0), (13.0, 0.8)):
+            self.feed(f, t, h, vd=0.5)
+        self.unusable_height(f, 13.1, math.nan, vd=3.5)
+        self.unusable_height(f, 13.8, math.nan, vd=0.0)
+        self.feed(f, 14.0, 0.02, vd=0.0)
+        self.feed(f, 15.0, 0.0, armed=False)
+        cls, detail, _ = self.classed(f)
+        self.assertEqual(cls, "crash", detail)
+
+    def test_nonfinite_heights_start_no_flight_phase_and_stay_out_of_the_record(self):
+        for bad in (math.nan, math.inf, -math.inf):
+            f = self.flight()
+            self.feed(f, 1.0, 0.0, armed=False)
+            self.feed(f, 2.0, 0.0)
+            self.unusable_height(f, 2.5, bad)
+            self.assertIsNone(f.obs["airborne_s"], bad)
+            self.feed(f, 3.0, 10.0)
+            self.unusable_height(f, 4.0, bad)
+            self.assertIsNone(f.obs["descent_s"], bad)
+            self.assertEqual(f.height(), f.obs["max_height_m"])
+            self.assertAlmostEqual(f.height(), 10.0)
+        # The ground reference waits for a usable height too.
+        f = self.flight()
+        self.unusable_height(f, 1.0, math.nan)
+        self.assertIsNone(f.truth)
+
+    def unusable_height(self, f, t, height, vd=0.5):
+        f.handle("GLOBAL_POSITION_INT", types.SimpleNamespace(time_boot_ms=int(t * 1000), lat=f.pad[0] * 1e7,
+                                                              lon=f.pad[1] * 1e7, relative_alt=800))
+        f.handle("SIM_STATE", types.SimpleNamespace(lat_int=f.pad[0] * 1e7, lon_int=f.pad[1] * 1e7, alt=height, vd=vd))
+
     def test_a_reply_to_the_clear_request_never_confirms_the_fault(self):
         """B3: the switch-on request is lost. The switch-off reply confirms only the switch-off."""
         f = self.flight(5200)  # this seed has a GPS loss: on is SIM_GPS1_ENABLE 0, off is 1
