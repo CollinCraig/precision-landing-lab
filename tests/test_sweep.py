@@ -1033,7 +1033,8 @@ class ScriptedVehicle:
     `ground_mode` and disarms. It confirms every parameter request at once.
     """
 
-    def __init__(self, ground_s=10.0, ground_mode=3, descent_vd=()):
+    def __init__(self, ground_s=10.0, ground_mode=3, descent_vd=(), blind_s=(math.inf, math.inf)):
+        self.blind_s = blind_s  # from and to, in seconds after the arming: the truth heights are NaN
         self.descent_vd = list(descent_vd)  # the downward speeds of the descent samples, then 0.5 m/s again
         self.t, self.queue, self.mode, self.armed, self.armed_at = 0.0, [], 0, False, None
         self.ground_s, self.ground_mode, self.param_requests = ground_s, ground_mode, []
@@ -1068,12 +1069,13 @@ class ScriptedVehicle:
         height = self.height()
         falling = self.armed_at is not None and self.t - self.armed_at > 7.0
         vd = self.descent_vd.pop(0) if falling and self.descent_vd else 0.5
+        blind = self.armed_at is not None and self.blind_s[0] <= self.t - self.armed_at < self.blind_s[1]
         self.queue += [
             Message(kind="GLOBAL_POSITION_INT", time_boot_ms=int(round(self.t * 1000)), lat=-350000000, lon=1490000000,
                     relative_alt=int(height * 1000)),
             Message(kind="HEARTBEAT", base_mode=128 if self.armed else 0, custom_mode=self.mode),
             Message(kind="SYS_STATUS", onboard_control_sensors_health=sweep_flight.PREARM_OK),
-            Message(kind="SIM_STATE", lat_int=-350000000, lon_int=1490000000, alt=584.0 + height, vd=vd)]
+            Message(kind="SIM_STATE", lat_int=-350000000, lon_int=1490000000, alt=math.nan if blind else 584.0 + height, vd=vd)]
         return None
 
 
@@ -1119,6 +1121,23 @@ class ScriptedFlightTests(unittest.TestCase):
             self.assertEqual((obs["stop"], obs["max_impact_mps"]), ("complete", 3.2))
             self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], "crash")
             json.dumps(obs, allow_nan=False)  # the evidence can be written
+
+    def test_a_flight_that_ends_at_unusable_heights_is_not_scored(self):
+        """The heights go NaN at 1 m and never come back, so the contact and the 3.2 m/s before it are not seen.
+        Without this rule the run was no_touchdown, or a landing when the heights went NaN after a touchdown."""
+        for start, touched in ((7.6, False), (8.1, True)):
+            _, obs = self.fly(seed=5207, descent_vd=(0.5, 0.5, 0.5, 0.5, 3.2), blind_s=(start, math.inf))
+            self.assertEqual((obs["stop"], obs["touchdown"] is not None), ("complete", touched))
+            cls, detail, _ = sweep.classify(obs, suite()[0], baseline=True)
+            self.assertEqual(cls, "infrastructure", detail)
+        # Usable heights again before the end: the contact is seen, with the speeds of the gap.
+        for vd, expected in ((3.2, "crash"), (0.5, "landed_off_pad")):
+            _, obs = self.fly(seed=5207, descent_vd=(0.5, 0.5, vd), blind_s=(7.6, 9.0))
+            self.assertEqual(obs["max_impact_mps"], vd)
+            self.assertEqual(sweep.classify(obs, suite()[0], baseline=True)[0], expected)
+        # A gap on the ground before the takeoff says nothing about the flight.
+        _, obs = self.fly(seed=5207, blind_s=(0.0, 0.3))
+        self.assertFalse(obs["impact_unmeasured"])
 
     def test_an_armed_guided_heartbeat_on_the_ground_earns_no_lua_credit(self):
         """B5, round 2, through the real loop: GUIDED appears only after the touchdown, while still armed."""

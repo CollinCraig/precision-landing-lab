@@ -198,7 +198,8 @@ def load_sweep(folder, allow_partial=False):
 def _check_touchdown(path, record):
     """Raise ValueError unless the touchdown of one record is absent (null) or a complete, finite
     measurement whose radial error is the distance of its own coordinates, and unless the outcome
-    class agrees that there was one."""
+    class agrees that there was one. The speed alone may be null: the simulator gave no usable speed for
+    that contact. The sweep never scores such a run as a flown result other than a crash."""
     touchdown, cls = record["touchdown"], record["outcome"]["class"]
     if touchdown is None:
         if cls in ("landed_on_pad", "landed_off_pad"):
@@ -208,9 +209,12 @@ def _check_touchdown(path, record):
         raise ValueError(f"{path}: the class is {cls}, but the record has a touchdown")
     # json.loads accepts NaN, and a list with a NaN has no order: one such value would change the CEP silently.
     need = {"t_sim_s", "east_err_m", "north_err_m", "radial_err_m", "speed_mps"}
-    if not isinstance(touchdown, dict) or not need <= set(touchdown) or not all(map(_finite, touchdown.values())):
+    unknown_speed = isinstance(touchdown, dict) and touchdown.get("speed_mps", 0) is None \
+        and cls in ("infrastructure", "crash")
+    if not isinstance(touchdown, dict) or not need <= set(touchdown) or not all(
+            _finite(value) or (unknown_speed and key == "speed_mps") for key, value in touchdown.items()):
         raise ValueError(f"{path}: a touchdown value is missing or not a finite number")
-    if touchdown["speed_mps"] < 0 or touchdown["radial_err_m"] < 0:
+    if (touchdown["speed_mps"] or 0) < 0 or touchdown["radial_err_m"] < 0:
         raise ValueError(f"{path}: the touchdown speed or the radial error is negative")
     # Format 1 rounded each value to a millimetre. Later formats keep the unrounded values.
     distance = math.hypot(touchdown["east_err_m"], touchdown["north_err_m"])

@@ -258,7 +258,8 @@ def classify(obs, suite, baseline):
         if crash_text or impact > scoring["crash_speed_mps"]:
             return "crash", crash_text or f"ground impact at {impact:.4f} m/s"
         if unmeasured:  # it may have been a crash: neither a landing nor any other flown result
-            return "infrastructure", "a ground contact has no usable speed (the simulator truth was not finite)"
+            return "infrastructure", ("the simulator truth was not finite at a ground contact or at the end of the "
+                                      "flight, so no speed is known for the impact")
         if obs["stop"] != "complete":
             return "timeout", obs["stop_detail"] or obs["stop"]
         if abort:

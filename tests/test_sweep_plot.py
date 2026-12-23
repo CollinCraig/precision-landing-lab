@@ -188,6 +188,21 @@ class StatisticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not a pll-sweep-run"):
             self.stats()
 
+    def test_an_unknown_touchdown_speed_is_read_but_never_as_a_landing(self):
+        """The sweep writes a null speed when the simulator truth had no usable one (class infrastructure, or crash
+        by another contact). One such run must not stop the plot of the whole sweep."""
+        for cls in ("infrastructure", "crash", "landed_on_pad", "timeout"):
+            record = synthetic_record(0, 0.0, 0.1, cls=cls)
+            record["touchdown"]["speed_mps"] = None
+            folder = self.tmp / f"null-speed-{cls}"
+            write_sweep(folder, [record, synthetic_record(1, 0.0, 0.1)])
+            if cls in ("infrastructure", "crash"):
+                _, rows = self.tables(folder)
+                self.assertEqual([row["touchdown_speed_mps"] for row in rows if row["class"] == cls], [""])
+            else:
+                with self.assertRaisesRegex(ValueError, "not a finite number"):
+                    self.stats(folder)
+
     def test_a_landing_needs_a_touchdown(self):
         """An on-pad count without a touchdown point would raise the rate and leave the CEP unchanged."""
         for index, cls in ((2, "landed_on_pad"), (5, "landed_off_pad")):
