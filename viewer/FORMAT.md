@@ -141,8 +141,8 @@ Rules (enforced by `parseViewer` in `app.js`, tested in `tests/app.test.js`):
 - The viewer rounds every time to a whole microsecond, the unit of
   `result.json`, before it compares two times.
 - Before the first sample the viewer shows events but no telemetry: the HUD
-  values are empty and the drone is hidden. The `perception` streams each start
-  at their own first time in the same way.
+  values are empty and the drone is hidden. A `perception` stream shows from its
+  own first time, and never before the first sample.
 - The other `source` fields and `frame` are informational.
   `source.kind: "synthetic"` shows a "synthetic" badge.
 - Unknown top-level keys are ignored (the viewer is a reader, not a validator).

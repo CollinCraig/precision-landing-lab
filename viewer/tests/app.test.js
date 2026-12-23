@@ -245,6 +245,9 @@ for (const [name, load] of Object.entries(LOADERS)) {
     // an older export starts 1 s into the run, so its last sample is at 3 s of the run
     await refuses({ t0: 'first-record', t0Us: START + 1000000 }, /samples until 3\.000 s.*duration_us 2100000/);
     await loads({ t0: 'first-record', t0Us: START + 1000000, durUs: 3000000 });
+    // exactly at the slack: 100000 + 200000 = 250000 + 50000, but 0.1 + 0.2 > 0.25 + 0.05 as numbers
+    await loads({ t: [0, 0.1, 0.2], t0: 'first-record', t0Us: START + 100000, durUs: 250000 });
+    await refuses({ t: [0, 0.1, 0.2], t0: 'first-record', t0Us: START + 100000, durUs: 249999 }, /samples until 0\.300 s.*duration_us 249999/);
     // a derived result counts from t0, not from the manifest start
     const derived = { derived: true, success: undefined, seed: undefined, scenario: undefined, mode: undefined };
     await loads({ t0: 'first-record', t0Us: START + 5000000, durUs: 2000000, result: derived });

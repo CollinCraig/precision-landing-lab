@@ -433,8 +433,8 @@
     }
   }
 
-  /** Slack for rounded sample times (s). Runner and exporter times are exact; hand-made files may round to 0.1 s. */
-  const END_SLACK_S = 0.05;
+  /** Slack for rounded sample times (us). Runner and exporter times are exact; hand-made files may round to 0.1 s. */
+  const END_SLACK_US = 50000;
 
   /**
    * The files of one replay must be from one run. Otherwise the verdict of another run would show on this flight.
@@ -495,9 +495,9 @@
       else if (t0 > end) differ(has(V, 'source.t0_unix_us', t0), has(M, 'started_unix_us', start) + ' and ' + has(R, 'duration_us', dur) + ' (the run ended at ' + end + ')');
       if (result !== null && !derived) offset = t0 - start;
     }
-    const ts = viewer.series.t, last = ts.length ? ts[ts.length - 1] + offset / 1e6 : 0;
-    if (dur !== null && last > dur / 1e6 + END_SLACK_S) {
-      throw new Error('These files do not belong together: viewer.json has samples until ' + last.toFixed(3) + ' s, but result.json has duration_us ' + dur + ' (' + (dur / 1e6).toFixed(3) + ' s)');
+    const ts = viewer.series.t, lastUs = ts.length ? Math.round(ts[ts.length - 1] * 1e6) + Math.round(offset) : 0;
+    if (dur !== null && lastUs > dur + END_SLACK_US) {
+      throw new Error('These files do not belong together: viewer.json has samples until ' + (lastUs / 1e6).toFixed(3) + ' s, but result.json has duration_us ' + dur + ' (' + (dur / 1e6).toFixed(3) + ' s)');
     }
     return offset;
   }
@@ -1085,7 +1085,8 @@
     const st = state.store, pad = { n: st.pad.n, e: st.pad.e, d: 0 };
     const res = state.result, sum = state.summary || {};
     const m = Hc.hudModel({
-      sample: s, store: st, per: state.per, result: res, verdict: sum.verdict, verdictSource: sum.source,
+      sample: s, store: st, per: s ? state.per : null, // no telemetry yet: no perception either
+      result: res, verdict: sum.verdict, verdictSource: sum.source,
       failure: res && res.failure_reason && typeof res.failure_reason === 'object' ? res.failure_reason.code : null,
       mode: sum.mode, t: state.t, intr: pres.intr, pad,
       padYawDeg: state.city ? state.city.vertiport.pad.yaw_deg : 0, tagSize: Hc.TAG_BLACK_M, mountUp: Hc.CAMERA_DEFAULT.mount_up_m,

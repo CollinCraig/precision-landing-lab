@@ -278,3 +278,22 @@ test('a sample, a perception tick and an event of the same microsecond show toge
     assert.doesNotMatch(before.$('m3hud').textContent, /estimate src = tag|dm 77/);
   }
 });
+
+test('perception that starts before the telemetry waits for the first sample', async () => {
+  const page = await openPage('?view=onboard');
+  const files = lateExport();
+  const viewer = files['viewer.json'];
+  viewer.series.t = [1, 1.5, 2]; // 4 s of the run; the perception starts at 3 s
+  viewer.perception.truth.n = [0.5, 0.5, 0.5];
+  viewer.perception.estimate = { t: [0, 1], valid: [1, 1], confidence: [0.9, 0.9], n: [0, 0], e: [0, 0], source: 'tag' };
+  await page.load(files);
+  seek(page, 6);
+  assert.equal(page.$('evtNow').textContent, 'Ready', 'the events play');
+  assert.equal(errorOf(page), undefined);
+  assert.equal(history(page), '');
+  assert.match(page.$('m3hud').textContent, /no estimate stream/);
+  seek(page, 8);
+  assert.equal(errorOf(page), '50.0');
+  assert.notEqual(history(page), '');
+  assert.match(page.$('m3hud').textContent, /estimate src = tag/);
+});
