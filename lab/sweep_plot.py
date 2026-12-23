@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import sweep_flight, vehicle_log
 from .sweep import (CLASSES, FAULT_KINDS, PLAN_FORMAT, REGISTRY, RUN_FORMAT, SUMMARY_FORMAT, refuse_protected,
-                    wilson)
+                    run_name, wilson)
 
 FORMATS = (1, 2, 3)
 ATTRIBUTIONS = ("lua", "unattributed", "baseline", "unknown")
@@ -181,6 +181,8 @@ def load_sweep(folder, allow_partial=False):
     if summary is not None:
         _reconcile(records, summary, not_run)
         _check_digests(digests, summary, plan)
+    if plan is not None and "attempt" in plan:
+        _match_attempt(records, plan)
     if version >= 2:
         _match_plan(records, plan)
     _check_landing_classes(records)
@@ -299,6 +301,21 @@ def _check_digests(digests, summary, plan):
             raise ValueError(f"the record of seed {run['seed']} ({run['run_id']}/sweep-run.json) changed after the "
                              f"sweep: its SHA-256 is {digests[run['run_id']]}, the summary says "
                              f"{run['record_sha256']}")
+
+
+def _match_attempt(records, plan):
+    """Raise ValueError unless every record has the run ID that this sweep gave its seed. The attempt token of the
+    plan is a part of it, so a record of another sweep of the same suite and seeds is refused, also when the
+    summary was changed with it or is absent. Plans from before the token have none and are not checked."""
+    attempt = plan["attempt"]
+    if not isinstance(attempt, str) or not attempt:
+        raise ValueError(f"sweep-plan.json has an attempt token that is not a text: {attempt!r}")
+    suite = {"suite": plan["suite"]["name"], "version": plan["suite"]["version"]}
+    for record in records:
+        want = run_name(suite, plan["arm"], record["seed"], attempt)
+        if record["run_id"] != want:
+            raise ValueError(f"record {record['run_id']} does not belong to this sweep: its plan gives seed "
+                             f"{record['seed']} the run ID {want} (a record of another attempt?)")
 
 
 def _match_plan(records, plan):

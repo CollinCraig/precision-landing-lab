@@ -194,6 +194,7 @@ The touchdown is the first truth sample below 0.10 m after the vehicle was airbo
 - a landing has no touchdown, a touchdown value is missing or not a finite number (only an `infrastructure` or `crash` record may have an unknown touchdown speed, null), the summary leaves out the radial error of a run, the radial error is not the distance of the touchdown coordinates, or a landing class disagrees with the pad radius;
 - a seed is both a reported run (or a record) and a seed that the sweep listed as not run, or a record is not in the summary;
 - the list of not-run seeds holds a seed that the plan never held, or the same seed twice (the plan itself may not repeat a seed either);
+- the plan has an attempt token and the run ID of a record is not the one that the suite, arm, seed and token give (a record of another sweep of the same seeds), also with `--partial`;
 - a format 2 or format 3 record has another arm, other script hashes or another plan digest than `sweep-plan.json`;
 - a format 2 or format 3 folder has no `sweep-plan.json`, or the plan or a record has no plan digest. A summary alone is not enough for these formats, and two missing digests never count as equal;
 - the folder has no plan and no summary;

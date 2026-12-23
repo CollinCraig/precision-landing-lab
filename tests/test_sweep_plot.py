@@ -323,6 +323,25 @@ class StatisticsTests(unittest.TestCase):
             write_sweep(folder, self.records[:3] + [record] + self.records[4:])
             self.refused(folder, "mixed records: " + what.strip())
 
+    def test_a_record_of_another_attempt_is_refused(self):
+        """Two sweeps of one suite fly the same seeds under the same plan digest. Only the attempt token in the run
+        ID tells their records apart, and a summary that was changed with the record agrees with it."""
+        for name, token, arm in (("own", "aaaaaaaa", "baseline"), ("other", "bbbbbbbb", "baseline"),
+                                 ("no-token", None, "baseline"), ("other-arm", "aaaaaaaa", "scripts")):
+            for summary in (True, False):
+                record = synthetic_record(7, 0.0, 0.1)
+                record["run_id"] = sweep.run_name({"suite": SUITE["name"], "version": SUITE["version"]}, arm, 7, token)
+                folder = self.tmp / f"attempt-{name}-{summary}"
+                write_sweep(folder, [record], summary=summary, digests=summary)
+                self.assertEqual(self.stats(folder, allow_partial=not summary)["runs"], 1)  # a plan without a token
+                self.edit(folder, "sweep-plan.json", lambda plan: plan.update(attempt="aaaaaaaa"))
+                if name == "own":
+                    self.assertEqual(self.stats(folder, allow_partial=not summary)["runs"], 1)
+                else:
+                    self.refused(folder, "does not belong to this sweep", allow_partial=not summary)
+        self.edit(folder, "sweep-plan.json", lambda plan: plan.update(attempt=None))
+        self.refused(folder, "attempt token", allow_partial=True)
+
     def test_records_must_match_the_plan_of_their_sweep(self):
         extra = self.tmp / "extra"
         write_sweep(extra, self.records)
