@@ -294,6 +294,13 @@ class StatisticsTests(unittest.TestCase):
         (self.folder / "sweep-summary.json").unlink()
         self.refused(self.folder, "missing records: planned seeds \\[8\\]")
 
+    def test_null_summary_run_is_refused(self):
+        path = self.folder / "sweep-summary.json"
+        data = json.loads(path.read_text())
+        data["runs"] = [None]
+        path.write_text(json.dumps(data))
+        self.refused(self.folder, "runs must be a list of objects")
+
     def test_only_integer_seeds_can_match_the_plan(self):
         # JSON false and 0.0 both compare equal to seed 0 in Python.
         for name, keys, value in (("SYNTHETIC-000/sweep-run.json", ("seed",), False),

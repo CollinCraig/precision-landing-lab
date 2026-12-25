@@ -154,7 +154,10 @@ def load_sweep(folder, allow_partial=False):
             raise ValueError("sweep-plan.json has no plan digest (suite.plan_sha256): the records have no plan "
                              "identity to be checked against")
     not_run = _checked_seeds(summary["not_run_seeds"], "not_run_seeds") if summary else []
-    reported = _checked_seeds([run.get("seed") for run in summary["runs"]], "sweep-summary.json") if summary else []
+    runs = summary.get("runs") if summary is not None else []
+    if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
+        raise ValueError("sweep-summary.json: runs must be a list of objects")
+    reported = _checked_seeds([run.get("seed") for run in runs], "sweep-summary.json")
     if plan is not None:
         planned = _checked_seeds(plan["selection"]["seeds"], "sweep-plan.json")
     else:
