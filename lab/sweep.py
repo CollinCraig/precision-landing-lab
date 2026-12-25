@@ -67,6 +67,10 @@ def _number(value, low=0.0):
     return type(value) in (int, float) and low <= value <= 1e6
 
 
+def valid_seed(value):
+    return type(value) is int and 0 <= value < 2**63
+
+
 def run_name(suite, arm, seed, attempt=None):
     """The run ID of one seed. It must pass lab.link.valid_run_id, which load_suite checks. A sweep gives its
     attempt token, so two sweeps of one suite never share a run ID. Without it, the suite, arm and seed decide."""
@@ -103,7 +107,7 @@ def load_suite(path):
         if not isinstance(suite[section], dict) or not set(keys) <= set(suite[section]):
             raise ValueError(f"{section} must be an object with {', '.join(keys)}")
     seeds = suite["seeds"]
-    if not isinstance(seeds, list) or not seeds or any(type(s) is not int or not 0 <= s < 2**63 for s in seeds) \
+    if not isinstance(seeds, list) or not seeds or not all(map(valid_seed, seeds)) \
             or len(set(seeds)) != len(seeds):
         raise ValueError("seeds must be distinct non-negative integers")
     # The longer arm name, the seed with the most digits and the attempt token that every sweep adds.

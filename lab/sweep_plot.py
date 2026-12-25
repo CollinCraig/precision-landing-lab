@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import sweep_flight, vehicle_log
 from .sweep import (CLASSES, FAULT_KINDS, PLAN_FORMAT, REGISTRY, RUN_FORMAT, SUMMARY_FORMAT, refuse_protected,
-                    run_name, valid_attempt, wilson)
+                    run_name, valid_attempt, valid_seed, wilson)
 
 FORMATS = (1, 2, 3)
 ATTRIBUTIONS = ("lua", "unattributed", "baseline", "unknown")
@@ -82,6 +82,13 @@ def _registered_seed_count(suite):
     return None
 
 
+def _checked_seeds(values, source):
+    # Check before set membership or equality: JSON booleans can alias integer seeds.
+    if not isinstance(values, list) or not all(map(valid_seed, values)):
+        raise ValueError(f"{source}: invalid seed list, expected non-negative integers below 2**63")
+    return values
+
+
 def load_sweep(folder, allow_partial=False):
     """Return (records, context) for a sweep folder, or raise ValueError when the set cannot be trusted.
 
@@ -115,7 +122,7 @@ def load_sweep(folder, allow_partial=False):
         records.append(record)
     if not records:
         raise ValueError(f"no */sweep-run.json in {folder}")
-    seeds = [r["seed"] for r in records]
+    seeds = _checked_seeds([r.get("seed") for r in records], "sweep-run.json")
     doubles = sorted({seed for seed in seeds if seeds.count(seed) > 1})
     if doubles:
         raise ValueError(f"duplicate records for seeds {doubles}: one sweep flies each seed once")
@@ -146,11 +153,12 @@ def load_sweep(folder, allow_partial=False):
         if not plan["suite"].get("plan_sha256"):
             raise ValueError("sweep-plan.json has no plan digest (suite.plan_sha256): the records have no plan "
                              "identity to be checked against")
-    not_run = list(summary["not_run_seeds"]) if summary else []
+    not_run = _checked_seeds(summary["not_run_seeds"], "not_run_seeds") if summary else []
+    reported = _checked_seeds([run.get("seed") for run in summary["runs"]], "sweep-summary.json") if summary else []
     if plan is not None:
-        planned = list(plan["selection"]["seeds"])
+        planned = _checked_seeds(plan["selection"]["seeds"], "sweep-plan.json")
     else:
-        planned = [run["seed"] for run in summary["runs"]] + not_run
+        planned = reported + not_run
     repeated = sorted({seed for seed in planned if planned.count(seed) > 1})
     if repeated:
         raise ValueError(f"seeds {repeated} are planned or listed more than once: one sweep flies each seed once")

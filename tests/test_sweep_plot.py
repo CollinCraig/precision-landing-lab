@@ -294,6 +294,32 @@ class StatisticsTests(unittest.TestCase):
         (self.folder / "sweep-summary.json").unlink()
         self.refused(self.folder, "missing records: planned seeds \\[8\\]")
 
+    def test_only_integer_seeds_can_match_the_plan(self):
+        # JSON false and 0.0 both compare equal to seed 0 in Python.
+        for name, keys, value in (("SYNTHETIC-000/sweep-run.json", ("seed",), False),
+                                  ("sweep-plan.json", ("selection", "seeds", 0), 0.0),
+                                  ("sweep-summary.json", ("runs", 0, "seed"), False)):
+            with self.subTest(name=name):
+                path = self.folder / name
+                original = path.read_text()
+                data = target = json.loads(original)
+                for key in keys[:-1]:
+                    target = target[key]
+                target[keys[-1]] = value
+                path.write_text(json.dumps(data))
+                try:
+                    self.refused(self.folder, "invalid seed")
+                finally:
+                    path.write_text(original)
+
+        folder = self.tmp / "partial"
+        write_sweep(folder, self.records[1:], not_run=[0])
+        path = folder / "sweep-summary.json"
+        data = json.loads(path.read_text())
+        data["not_run_seeds"] = [False]
+        path.write_text(json.dumps(data))
+        self.refused(folder, "invalid seed", allow_partial=True)
+
     def test_a_duplicate_seed_is_refused(self):
         again = dict(self.records[0], run_id="SYNTHETIC-000-again")
         (self.folder / again["run_id"]).mkdir()
